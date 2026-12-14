@@ -65,7 +65,7 @@ func TestStopEgressNoSubscriber(t *testing.T) {
 		for i, status := range statuses {
 			io.GetEgressReturnsOnCall(i, &livekit.EgressInfo{EgressId: req.EgressId, Status: status}, nil)
 		}
-		return service.NewEgressService(nil, launcher, io, nil), launcher, io
+		return service.NewEgressService(nil, launcher, io, nil, nil), launcher, io
 	}
 
 	requireTwirpCode := func(t *testing.T, err error, code twirp.ErrorCode) {

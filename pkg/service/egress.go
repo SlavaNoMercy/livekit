@@ -49,6 +49,7 @@ type EgressService struct {
 	client      rpc.EgressClient
 	io          IOClient
 	roomService livekit.RoomService
+	idempotency EgressIdempotencyStore
 }
 
 type egressLauncher struct {
@@ -62,12 +63,14 @@ func NewEgressService(
 	launcher rtc.EgressLauncher,
 	io IOClient,
 	rs livekit.RoomService,
+	idempotency EgressIdempotencyStore,
 ) *EgressService {
 	return &EgressService{
 		client:      client,
 		io:          io,
 		roomService: rs,
 		launcher:    launcher,
+		idempotency: idempotency,
 	}
 }
 
@@ -83,30 +86,63 @@ func NewEgressLauncher(client rpc.EgressClient, io IOClient, store ServiceStore)
 }
 
 func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgressRequest) (*livekit.EgressInfo, error) {
-	sourceType, outputType := egress.GetTypes(&livekit.EgressInfo_Egress{Egress: req})
-	fields := []any{
-		"room", req.RoomName,
-		"sourceType", sourceType,
-		"outputType", outputType,
+	if req == nil || req.GetIdempotencyKey() == "" {
+		return nil, twirp.NewError(twirp.InvalidArgument, "idempotency_key is required")
 	}
-	defer func() {
-		AppendLogFields(ctx, fields...)
-	}()
-
+	sourceType, outputType := egress.GetTypes(&livekit.EgressInfo_Egress{Egress: req})
+	fields := []any{"room", req.RoomName, "sourceType", sourceType, "outputType", outputType}
+	defer func() { AppendLogFields(ctx, fields...) }()
+	if s.idempotency == nil {
+		return nil, ErrEgressNotConnected
+	}
+	apiKey := GetAPIKey(ctx)
+	if apiKey == "" {
+		return nil, twirpAuthError(ErrPermissionDenied)
+	}
+	fingerprint, err := egressRequestFingerprint(req)
+	if err != nil {
+		return nil, err
+	}
+	keyHash := egressIdempotencyKeyHash(apiKey, req.GetIdempotencyKey())
 	egressID, idFromCtx := EgressID(ctx)
-	ei, err := s.startEgress(ctx, &rpc.StartEgressRequest{
-		EgressId: egressID,
+	if !idFromCtx {
+		egressID = guid.New(utils.EgressPrefix)
+		ctx = WithEgressID(ctx, egressID)
+	}
+	if !idFromCtx {
+		fields = append(fields, "egressID", egressID)
+	}
+	existing, created, err := s.idempotency.ReserveEgressIdempotency(ctx, keyHash, EgressIdempotencyRecord{
+		Fingerprint: fingerprint,
+		EgressID:    egressID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !created {
+		if existing.Fingerprint != fingerprint {
+			return nil, twirp.NewError(twirp.InvalidArgument, "idempotency_key was already used with a different request")
+		}
+		info, err := s.io.GetEgress(ctx, &rpc.GetEgressRequest{EgressId: existing.EgressID})
+		if err != nil {
+			return nil, twirp.NewError(twirp.Unavailable, "request with this idempotency_key is still starting")
+		}
+		return info, nil
+	}
+	info, err := s.startEgress(ctx, &rpc.StartEgressRequest{
+		EgressId:       egressID,
+		IdempotencyKey: req.GetIdempotencyKey(),
 		Request: &rpc.StartEgressRequest_Egress{
 			Egress: req,
 		},
 	})
 	if err != nil {
+		if releaseErr := s.idempotency.ReleaseEgressIdempotency(ctx, keyHash, egressID); releaseErr != nil {
+			logger.Errorw("could not release failed egress idempotency reservation", releaseErr, "egressID", egressID)
+		}
 		return nil, err
 	}
-	if !idFromCtx {
-		fields = append(fields, "egressID", ei.EgressId)
-	}
-	return ei, err
+	return info, nil
 }
 
 func (s *EgressService) StartRoomCompositeEgress(ctx context.Context, req *livekit.RoomCompositeEgressRequest) (*livekit.EgressInfo, error) {

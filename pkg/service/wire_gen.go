@@ -107,7 +107,8 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		return nil, err
 	}
 	agentDispatchService := NewAgentDispatchService(limitConfig, v4, topicFormatter, roomAllocator, router)
-	egressService := NewEgressService(egressClient, rtcEgressLauncher, ioInfoService, roomService)
+	egressIdempotencyStore := getEgressIdempotencyStore(egressStore)
+	egressService := NewEgressService(egressClient, rtcEgressLauncher, ioInfoService, roomService, egressIdempotencyStore)
 	ingressConfig := getIngressConfig(conf)
 	ingressClient, err := rpc.NewIngressClient(clientParams)
 	if err != nil {
@@ -278,6 +279,11 @@ func getEgressStore(s ObjectStore) EgressStore {
 	default:
 		return nil
 	}
+}
+
+func getEgressIdempotencyStore(s EgressStore) EgressIdempotencyStore {
+	store, _ := s.(EgressIdempotencyStore)
+	return store
 }
 
 func getIngressStore(s ObjectStore) IngressStore {
