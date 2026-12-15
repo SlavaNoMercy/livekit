@@ -20,12 +20,15 @@ import (
 // in one PostgreSQL database. Migrations are explicit and versioned.
 type PostgresEgressStore struct{ db *sql.DB }
 
+func (s *PostgresEgressStore) Close() error { return s.db.Close() }
+
 func NewPostgresEgressStore(db *sql.DB) (*PostgresEgressStore, error) {
 	if db == nil {
 		return nil, errors.New("postgres egress: database is required")
 	}
 	s := &PostgresEgressStore{db: db}
 	if err := s.Migrate(context.Background()); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -67,6 +70,12 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 	}
 	if version == 1 {
 		if _, err = tx.ExecContext(ctx, `ALTER TABLE livekit_egress_state ADD COLUMN IF NOT EXISTS create_accepted boolean NOT NULL DEFAULT false`); err != nil {
+			return err
+		}
+		// A v1 row may already have emitted EgressStarted even when its STARTING
+		// snapshot did not change. Suppress duplicate telemetry after upgrade;
+		// newly inserted v2 rows retain the false default until first Create.
+		if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET create_accepted=true`); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_schema_version SET version=2 WHERE version=1`); err != nil {
@@ -322,7 +331,7 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	if info.EndedAt != 0 {
 		ended = time.Unix(0, info.EndedAt)
 	}
-	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN $2='' THEN room_name ELSE $2 END,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6,create_accepted=create_accepted OR $7 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended, allowCreate)
+	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN $2='' THEN room_name ELSE $2 END,request_type=CASE WHEN request_type='' THEN $8 ELSE request_type END,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6,create_accepted=create_accepted OR $7 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended, allowCreate, newType)
 	if e != nil {
 		return false, false, e
 	}

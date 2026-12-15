@@ -38,12 +38,12 @@ import (
 
 // Injectors from wire.go:
 
-func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, error) {
+func initializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, func(), error) {
 	limitConfig := getLimitConf(conf)
 	apiConfig := getAPIConf(conf)
 	universalClient, err := createRedisClient(conf)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	nodeID := getNodeID(currentNode)
 	psrpcConfig := getPSRPCConfig(conf)
@@ -51,72 +51,80 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	signalRelayConfig := getSignalRelayConfig(conf)
 	signalClient, err := routing.NewSignalClient(nodeID, v, signalRelayConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	clientParams := getPSRPCClientParams(psrpcConfig, v)
 	roomConfig := getRoomConfig(conf)
 	roomManagerClient, err := routing.NewRoomManagerClient(clientParams, roomConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	keepalivePubSub, err := rpc.NewKeepalivePubSub(clientParams)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	nodeStatsConfig := getNodeStatsConfig(conf)
 	router := routing.CreateRouter(universalClient, currentNode, signalClient, roomManagerClient, keepalivePubSub, nodeStatsConfig)
 	objectStore := createStore(universalClient)
 	roomAllocator, err := NewRoomAllocator(conf, router, objectStore)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	egressClient, err := rpc.NewEgressClient(clientParams)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	db, err := createPostgresDB(conf)
+	db, cleanup, err := createPostgresDB(conf)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	egressStore, err := getEgressStore(conf, objectStore, db)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	ingressStore := getIngressStore(objectStore)
 	sipStore := getSIPStore(objectStore)
 	keyProvider, err := createKeyProvider(conf)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	queuedNotifier, err := createWebhookNotifier(conf, keyProvider)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	analyticsService := telemetry.NewAnalyticsService(conf, currentNode)
 	telemetryService := createTelemetryService(queuedNotifier, analyticsService)
 	ioInfoService, err := NewIOInfoService(v, egressStore, ingressStore, sipStore, telemetryService)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService, objectStore, egressStore)
 	topicFormatter := rpc.NewTopicFormatter()
 	v2, err := rpc.NewTypedRoomClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	v3, err := rpc.NewTypedParticipantClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	tokenRevocationStore := getTokenRevocationStore(conf, objectStore)
 	revokeTokenClient := getRevokeTokenClient(conf, tokenRevocationStore)
 	roomService, err := NewRoomService(limitConfig, apiConfig, router, roomAllocator, objectStore, rtcEgressLauncher, topicFormatter, v2, v3, revokeTokenClient)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	v4, err := rpc.NewTypedAgentDispatchInternalClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	agentDispatchService := NewAgentDispatchService(limitConfig, v4, topicFormatter, roomAllocator, router)
 	egressIdempotencyStore := getEgressIdempotencyStore(egressStore)
@@ -124,29 +132,34 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	ingressConfig := getIngressConfig(conf)
 	ingressClient, err := rpc.NewIngressClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	ingressService := NewIngressService(ingressConfig, limitConfig, nodeID, v, ingressClient, ingressStore, ioInfoService, telemetryService)
 	sipConfig := getSIPConfig(conf)
 	sipClient, err := newSIPClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	sipService := NewSIPService(sipConfig, nodeID, v, sipClient, sipStore, roomService, telemetryService)
 	rtcService := NewRTCService(conf, roomAllocator, router, telemetryService)
 	v5, err := rpc.NewTypedWHIPParticipantClient(clientParams)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	serviceWHIPService, err := NewWHIPService(conf, router, roomAllocator, clientParams, topicFormatter, v5)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	registry := endpoint.NewRegistry()
 	endpointScopes := NewEndpointScopes()
 	agentHandler, err := NewAgentHandler(conf, currentNode, v, keyProvider, registry, endpointScopes)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	agentWSService := NewAgentWSService(conf, agentHandler)
 	agentWTService := NewAgentWTService(agentHandler)
@@ -154,7 +167,8 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	agentConfig := getAgentConfig(conf)
 	client, err := agent.NewAgentClient(v, agentConfig)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	agentStore := getAgentStore(objectStore)
 	timedVersionGenerator := utils.NewDefaultTimedVersionGenerator()
@@ -162,22 +176,28 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	forwardStats := createForwardStats(conf)
 	roomManager, err := NewLocalRoomManager(conf, objectStore, currentNode, router, roomAllocator, telemetryService, client, agentStore, rtcEgressLauncher, timedVersionGenerator, turnAuthHandler, v, forwardStats)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	signalServer, err := NewDefaultSignalServer(currentNode, v, signalRelayConfig, router, roomManager)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	v6 := getTURNAuthHandlerFunc(turnAuthHandler)
 	server, err := newInProcessTurnServer(conf, v6)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	livekitServer, err := NewLivekitServer(conf, roomService, agentDispatchService, egressService, ingressService, sipService, ioInfoService, rtcService, serviceWHIPService, agentWSService, agentWTService, agentEndpointService, keyProvider, router, roomManager, telemetryService, signalServer, server, tokenRevocationStore, currentNode)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
-	return livekitServer, nil
+	return livekitServer, func() {
+		cleanup()
+	}, nil
 }
 
 func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routing.Router, error) {
@@ -209,6 +229,17 @@ func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routi
 }
 
 // wire.go:
+
+func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, error) {
+	server, cleanup, err := initializeServer(conf, currentNode)
+	if err != nil {
+		return nil, err
+	}
+	if conf.Postgres.DSN != "" && cleanup != nil {
+		server.ioService.poolCleanup = cleanup
+	}
+	return server, nil
+}
 
 func getNodeID(currentNode routing.LocalNode) livekit.NodeID {
 	return currentNode.NodeID()
@@ -284,19 +315,19 @@ func getMessageBus(rc redis.UniversalClient, psrpcConf rpc.PSRPCConfig) psrpc.Me
 	return redisbus.New(rc, opts...)
 }
 
-func createPostgresDB(conf *config.Config) (*sql.DB, error) {
+func createPostgresDB(conf *config.Config) (*sql.DB, func(), error) {
 	if conf.Postgres.DSN == "" {
-		return nil, nil
+		return nil, func() {}, nil
 	}
 	db, err := sql.Open("pgx", conf.Postgres.DSN)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = db.Ping(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("connect postgres egress store: %w", err)
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("connect postgres egress store: %w", err)
 	}
-	return db, nil
+	return db, func() { _ = db.Close() }, nil
 }
 
 func getEgressStore(conf *config.Config, s ObjectStore, db *sql.DB) (EgressStore, error) {

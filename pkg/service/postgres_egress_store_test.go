@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
 	"google.golang.org/protobuf/proto"
 )
@@ -209,4 +212,210 @@ func TestPostgresEgressCreateTelemetryAndRoomIdentity(t *testing.T) {
 		}
 	}
 	t.Fatal("room-filtered listing lost egress after empty-name callback")
+}
+
+func TestPostgresEgressConcurrentCreateAndReserve(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	db1, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db1.Close()
+	db2, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	s1, err := NewPostgresEgressStore(db1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := NewPostgresEgressStore(db2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	telemetry := &telemetryfakes.FakeTelemetryService{}
+	io1, err := NewIOInfoService(nil, s1, nil, nil, telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io2, err := NewIOInfoService(nil, s2, nil, nil, telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	suffix := time.Now().UTC().Format("20060102150405.000000000")
+	id := "eg_create_race_" + suffix
+	first := &livekit.EgressInfo{EgressId: id, RoomName: "same-room", Status: livekit.EgressStatus_EGRESS_STARTING, UpdatedAt: 100}
+	second := proto.Clone(first).(*livekit.EgressInfo)
+	second.UpdatedAt = 101
+	second.RoomId = "worker-room"
+	start := make(chan struct{})
+	results := make(chan struct {
+		created bool
+		err     error
+	}, 2)
+	for _, pair := range []struct {
+		s *PostgresEgressStore
+		i *livekit.EgressInfo
+	}{{s1, first}, {s2, second}} {
+		io := io1
+		if pair.s == s2 {
+			io = io2
+		}
+		go func(io *IOInfoService, i *livekit.EgressInfo) {
+			<-start
+			_, e := io.CreateEgress(ctx, i)
+			results <- struct {
+				created bool
+				err     error
+			}{false, e}
+		}(io, pair.i)
+	}
+	close(start)
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+	}
+	if telemetry.EgressStartedCallCount() != 1 {
+		t.Fatalf("concurrent first Create EgressStarted count = %d, want 1", telemetry.EgressStartedCallCount())
+	}
+
+	racedID := "eg_create_reserve_race_" + suffix
+	key := "eg-create-reserve-key-" + suffix
+	callback := &livekit.EgressInfo{EgressId: racedID, RoomName: "reserved-room", Status: livekit.EgressStatus_EGRESS_STARTING, UpdatedAt: 200}
+	start = make(chan struct{})
+	type reserveResult struct {
+		created bool
+		err     error
+	}
+	reserveOut := make(chan reserveResult, 1)
+	createOut := make(chan reserveResult, 1)
+	go func() {
+		<-start
+		_, c, e := s1.ReserveEgressIdempotency(ctx, key, EgressIdempotencyRecord{Fingerprint: "fp", EgressID: racedID})
+		reserveOut <- reserveResult{c, e}
+	}()
+	go func() { <-start; _, e := io2.CreateEgress(ctx, callback); createOut <- reserveResult{true, e} }()
+	close(start)
+	rsv, cr := <-reserveOut, <-createOut
+	if rsv.err != nil || cr.err != nil {
+		t.Fatalf("reserve/create race errors: reserve=%v create=%v", rsv.err, cr.err)
+	}
+	if !rsv.created {
+		t.Fatal("reserve race did not durably create idempotency key")
+	}
+	if !cr.created {
+		t.Fatal("Create/reserve race failed to execute Create callback")
+	}
+	if telemetry.EgressStartedCallCount() != 2 {
+		t.Fatalf("total EgressStarted calls after two races = %d, want exactly 2", telemetry.EgressStartedCallCount())
+	}
+	// If reserve won the row race, exactly its first callback acceptance emits
+	// telemetry; if Create won, reserve attaches the key to that same row.
+	if got, err := s1.LoadEgress(ctx, racedID); err != nil || got.RoomName != "reserved-room" {
+		t.Fatalf("reserve/Create identity = %#v, %v", got, err)
+	}
+}
+
+func TestPostgresEgressV1UpgradeSuppressesDuplicateCreateTelemetry(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "egress_upgrade_" + time.Now().UTC().Format("150405000000")
+	if _, err = admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	upgradeDB, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgradeDB.Close()
+	_, err = upgradeDB.Exec(`CREATE TABLE livekit_egress_schema_version(version integer PRIMARY KEY); INSERT INTO livekit_egress_schema_version VALUES(1);
+CREATE TABLE livekit_egress_state(egress_id text PRIMARY KEY, room_name text NOT NULL DEFAULT '', request_type text NOT NULL DEFAULT '', status integer NOT NULL, info bytea NOT NULL, revision bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE livekit_egress_keys(key_hash text PRIMARY KEY, fingerprint text NOT NULL, egress_id text NOT NULL UNIQUE REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz);
+CREATE TABLE livekit_egress_history(egress_id text NOT NULL REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, revision bigint NOT NULL, status integer NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY(egress_id, revision))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := proto.Marshal(&livekit.EgressInfo{EgressId: "eg_previously_started", Status: livekit.EgressStatus_EGRESS_STARTING})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = upgradeDB.Exec(`INSERT INTO livekit_egress_state(egress_id,status,info) VALUES('eg_previously_started',$1,$2)`, livekit.EgressStatus_EGRESS_STARTING, oldInfo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = upgradeDB.Exec(`INSERT INTO livekit_egress_history(egress_id,revision,status,updated_at) VALUES('eg_previously_started',1,$1,now())`, livekit.EgressStatus_EGRESS_STARTING); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewPostgresEgressStore(upgradeDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted bool
+	if err = upgradeDB.QueryRow(`SELECT create_accepted FROM livekit_egress_state WHERE egress_id='eg_previously_started'`).Scan(&accepted); err != nil {
+		t.Fatal(err)
+	}
+	if !accepted {
+		t.Fatal("v1 existing row must suppress duplicate start telemetry after upgrade")
+	}
+	created, err := store.CreateEgress(context.Background(), &livekit.EgressInfo{EgressId: "eg_previously_started", Status: livekit.EgressStatus_EGRESS_STARTING, UpdatedAt: 100})
+	if err != nil || created {
+		t.Fatalf("upgraded accepted Create = %v, %v", created, err)
+	}
+}
+
+type closeTrackingEgressStore struct {
+	EgressStore
+	closes atomic.Int32
+}
+
+func (s *closeTrackingEgressStore) Close() error { s.closes.Add(1); return nil }
+
+func TestIOInfoServiceStopDrainsOperationsAndClosesOnce(t *testing.T) {
+	store := &closeTrackingEgressStore{}
+	service := &IOInfoService{es: store, shutdown: make(chan struct{})}
+	if !service.beginStoreOperation() {
+		t.Fatal("operation rejected before shutdown")
+	}
+	done := make(chan struct{})
+	go func() { service.Stop(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("Stop closed pool before the active operation completed")
+	case <-time.After(25 * time.Millisecond):
+	}
+	if store.closes.Load() != 0 {
+		t.Fatal("pool closed before active operation drained")
+	}
+	service.endStoreOperation()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish after operation drain")
+	}
+	service.Stop()
+	if store.closes.Load() != 1 {
+		t.Fatalf("Close calls = %d, want 1", store.closes.Load())
+	}
+	if service.beginStoreOperation() {
+		service.endStoreOperation()
+		t.Fatal("operation accepted after Stop")
+	}
 }

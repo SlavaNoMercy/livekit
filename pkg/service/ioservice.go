@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -37,8 +38,25 @@ type IOInfoService struct {
 	ss        SIPStore
 	telemetry telemetry.TelemetryService
 
-	shutdown chan struct{}
+	shutdown    chan struct{}
+	stopOnce    sync.Once
+	opMu        sync.Mutex
+	stopping    bool
+	activeOps   sync.WaitGroup
+	poolCleanup func()
 }
+
+func (s *IOInfoService) beginStoreOperation() bool {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.activeOps.Add(1)
+	return true
+}
+
+func (s *IOInfoService) endStoreOperation() { s.activeOps.Done() }
 
 func NewIOInfoService(
 	bus psrpc.MessageBus,
@@ -60,6 +78,9 @@ func NewIOInfoService(
 			otelpsrpc.ServerOptions(otelpsrpc.Config{}),
 		)
 		if err != nil {
+			if closer, ok := es.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
 			return nil, err
 		}
 		s.ioServer = ioServer
@@ -79,6 +100,9 @@ func (s *IOInfoService) Start() error {
 		}
 		if pg, ok := s.es.(interface{ CleanExpired(context.Context) error }); ok {
 			if err := pg.CleanExpired(context.Background()); err != nil {
+				if closer, ok := s.es.(interface{ Close() error }); ok {
+					_ = closer.Close()
+				}
 				return err
 			}
 			go func() {
@@ -102,14 +126,30 @@ func (s *IOInfoService) Start() error {
 }
 
 func (s *IOInfoService) Stop() {
-	close(s.shutdown)
-
-	if s.ioServer != nil {
-		s.ioServer.Shutdown()
-	}
+	s.stopOnce.Do(func() {
+		s.opMu.Lock()
+		s.stopping = true
+		s.opMu.Unlock()
+		close(s.shutdown)
+		if s.ioServer != nil {
+			s.ioServer.Shutdown()
+		}
+		s.activeOps.Wait()
+		if s.poolCleanup != nil {
+			s.poolCleanup()
+		} else if closer, ok := s.es.(interface{ Close() error }); ok {
+			if err := closer.Close(); err != nil {
+				logger.Errorw("could not close egress store", err)
+			}
+		}
+	})
 }
 
 func (s *IOInfoService) CreateEgress(ctx context.Context, info *livekit.EgressInfo) (*emptypb.Empty, error) {
+	if !s.beginStoreOperation() {
+		return nil, ErrEgressNotConnected
+	}
+	defer s.endStoreOperation()
 	if s.es == nil {
 		return nil, ErrEgressNotConnected
 	}
@@ -147,6 +187,10 @@ func (s *IOInfoService) CreateEgress(ctx context.Context, info *livekit.EgressIn
 }
 
 func (s *IOInfoService) UpdateEgress(ctx context.Context, info *livekit.EgressInfo) (*emptypb.Empty, error) {
+	if !s.beginStoreOperation() {
+		return nil, ErrEgressNotConnected
+	}
+	defer s.endStoreOperation()
 	if s.es == nil {
 		return nil, ErrEgressNotConnected
 	}
@@ -195,6 +239,10 @@ func emitEgressTelemetry(ctx context.Context, t telemetry.TelemetryService, info
 }
 
 func (s *IOInfoService) GetEgress(ctx context.Context, req *rpc.GetEgressRequest) (*livekit.EgressInfo, error) {
+	if !s.beginStoreOperation() {
+		return nil, ErrEgressNotConnected
+	}
+	defer s.endStoreOperation()
 	if s.es == nil {
 		return nil, ErrEgressNotConnected
 	}
@@ -209,6 +257,10 @@ func (s *IOInfoService) GetEgress(ctx context.Context, req *rpc.GetEgressRequest
 }
 
 func (s *IOInfoService) ListEgress(ctx context.Context, req *livekit.ListEgressRequest) (*livekit.ListEgressResponse, error) {
+	if !s.beginStoreOperation() {
+		return nil, ErrEgressNotConnected
+	}
+	defer s.endStoreOperation()
 	if s.es == nil {
 		return nil, ErrEgressNotConnected
 	}

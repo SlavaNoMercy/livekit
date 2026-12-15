@@ -49,6 +49,17 @@ import (
 )
 
 func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, error) {
+	server, cleanup, err := initializeServer(conf, currentNode)
+	if err != nil {
+		return nil, err
+	}
+	if conf.Postgres.DSN != "" && cleanup != nil {
+		server.ioService.poolCleanup = cleanup
+	}
+	return server, nil
+}
+
+func initializeServer(conf *config.Config, currentNode routing.LocalNode) (*LivekitServer, func(), error) {
 	wire.Build(
 		getNodeID,
 		createRedisClient,
@@ -118,7 +129,7 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		utils.NewDefaultTimedVersionGenerator,
 		NewLivekitServer,
 	)
-	return &LivekitServer{}, nil
+	return &LivekitServer{}, nil, nil
 }
 
 func InitializeRouter(conf *config.Config, currentNode routing.LocalNode) (routing.Router, error) {
@@ -214,19 +225,19 @@ func getMessageBus(rc redis.UniversalClient, psrpcConf rpc.PSRPCConfig) psrpc.Me
 	return redisbus.New(rc, opts...)
 }
 
-func createPostgresDB(conf *config.Config) (*sql.DB, error) {
+func createPostgresDB(conf *config.Config) (*sql.DB, func(), error) {
 	if conf.Postgres.DSN == "" {
-		return nil, nil
+		return nil, func() {}, nil
 	}
 	db, err := sql.Open("pgx", conf.Postgres.DSN)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = db.Ping(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("connect postgres egress store: %w", err)
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("connect postgres egress store: %w", err)
 	}
-	return db, nil
+	return db, func() { _ = db.Close() }, nil
 }
 
 func getEgressStore(conf *config.Config, s ObjectStore, db *sql.DB) (EgressStore, error) {
