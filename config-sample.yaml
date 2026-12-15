@@ -13,6 +13,10 @@
 # limitations under the License.
 
 # main TCP port for RoomService and RTC endpoint
+# Optional Egress state store. Provision/migrate PostgreSQL before enabling and
+# coordinate cutover after draining/backfilling existing Redis Egress state.
+# postgres:
+#   dsn: postgres://livekit:password@localhost:5432/livekit?sslmode=disable
 # for production setups, this port should be placed behind a load balancer with TLS
 port: 7880
 

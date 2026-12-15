@@ -98,6 +98,7 @@ type Config struct {
 	WebTransport   WebTransportConfig       `yaml:"webtransport,omitempty"`
 	RTC            RTCConfig                `yaml:"rtc,omitempty"`
 	Redis          redisLiveKit.RedisConfig `yaml:"redis,omitempty"`
+	Postgres       PostgresConfig           `yaml:"postgres,omitempty"`
 	Audio          sfu.AudioConfig          `yaml:"audio,omitempty"`
 	Video          VideoConfig              `yaml:"video,omitempty"`
 	Room           RoomConfig               `yaml:"room,omitempty"`
@@ -131,6 +132,11 @@ type Config struct {
 	API APIConfig `yaml:"api,omitempty"`
 
 	TokenRevocation TokenRevocationConfig `yaml:"token_revocation,omitempty"`
+}
+
+// PostgresConfig enables PostgreSQL as the sole Egress state store.
+type PostgresConfig struct {
+	DSN string `yaml:"dsn,omitempty"`
 }
 
 // WebTransportConfig is the node's HTTP/3 listener. QUIC has no plaintext mode,
