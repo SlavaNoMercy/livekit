@@ -139,6 +139,13 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		},
 	})
 	if err != nil {
+		if _, postgresMode := s.idempotency.(interface {
+			PrepareEgress(context.Context, *rpc.StartEgressRequest) error
+		}); !postgresMode {
+			if releaseErr := s.idempotency.ReleaseEgressIdempotency(ctx, keyHash, egressID); releaseErr != nil {
+				logger.Errorw("could not release failed egress idempotency reservation", releaseErr, "egressID", egressID)
+			}
+		}
 		return nil, err
 	}
 	return info, nil
