@@ -535,6 +535,21 @@ func (s *RedisStore) ReserveEgressIdempotency(ctx context.Context, keyHash strin
 	return existing, created == 1, nil
 }
 
+func (s *RedisStore) LookupEgressIdempotency(ctx context.Context, keyHash string) (EgressIdempotencyRecord, bool, error) {
+	value, err := s.rc.Get(ctx, EgressIdempotencyPrefix+keyHash).Result()
+	if err == redis.Nil {
+		return EgressIdempotencyRecord{}, false, nil
+	}
+	if err != nil {
+		return EgressIdempotencyRecord{}, false, err
+	}
+	var record EgressIdempotencyRecord
+	if err := json.Unmarshal([]byte(value), &record); err != nil {
+		return record, false, fmt.Errorf("could not decode egress idempotency record: %w", err)
+	}
+	return record, true, nil
+}
+
 func (s *RedisStore) ReleaseEgressIdempotency(ctx context.Context, keyHash string, egressID string) error {
 	key := EgressIdempotencyPrefix + keyHash
 	index := EgressIdempotencyEgressPrefix + egressID

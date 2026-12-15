@@ -13,6 +13,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -378,6 +379,128 @@ CREATE TABLE livekit_egress_history(egress_id text NOT NULL REFERENCES livekit_e
 	created, err := store.CreateEgress(context.Background(), &livekit.EgressInfo{EgressId: "eg_previously_started", Status: livekit.EgressStatus_EGRESS_STARTING, UpdatedAt: 100})
 	if err != nil || created {
 		t.Fatalf("upgraded accepted Create = %v, %v", created, err)
+	}
+}
+
+func TestPostgresEgressUnversionedSQLUpgrade(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "egress_raw_upgrade_" + time.Now().UTC().Format("150405000000")
+	if _, err = admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE livekit_egress_state (egress_id text PRIMARY KEY, room_name text NOT NULL DEFAULT '', request_type text NOT NULL DEFAULT '', status integer NOT NULL, info bytea NOT NULL, revision bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE livekit_egress_keys (key_hash text PRIMARY KEY, fingerprint text NOT NULL, egress_id text NOT NULL UNIQUE REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz);
+CREATE TABLE livekit_egress_history (egress_id text NOT NULL REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, revision bigint NOT NULL, status integer NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY(egress_id,revision))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := proto.Marshal(&livekit.EgressInfo{EgressId: "eg_raw_existing", Status: livekit.EgressStatus_EGRESS_STARTING})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO livekit_egress_state(egress_id,status,info) VALUES('eg_raw_existing',$1,$2)`, livekit.EgressStatus_EGRESS_STARTING, info); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewPostgresEgressStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted bool
+	if err = db.QueryRow(`SELECT create_accepted FROM livekit_egress_state WHERE egress_id='eg_raw_existing'`).Scan(&accepted); err != nil {
+		t.Fatal(err)
+	}
+	if !accepted {
+		t.Fatal("pre-version row must be marked as already accepted")
+	}
+	var version int
+	if err = db.QueryRow(`SELECT version FROM livekit_egress_schema_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("migrated version = %d, %v", version, err)
+	}
+	if _, _, err = store.ReserveEgressIdempotency(context.Background(), "raw-upgrade-key", EgressIdempotencyRecord{Fingerprint: "fp", EgressID: "eg_new_reservation"}); err != nil {
+		t.Fatal(err)
+	}
+	var newAccepted bool
+	if err = db.QueryRow(`SELECT create_accepted FROM livekit_egress_state WHERE egress_id='eg_new_reservation'`).Scan(&newAccepted); err != nil {
+		t.Fatal(err)
+	}
+	if newAccepted {
+		t.Fatal("new reservation must retain false telemetry marker")
+	}
+	prepared := &rpc.StartEgressRequest{EgressId: "eg_prepared", RoomId: "RM_room", Request: &rpc.StartEgressRequest_Egress{Egress: &livekit.StartEgressRequest{RoomName: "prepared-room"}}}
+	if _, created, err := store.ReserveEgressStart(context.Background(), "prepared-key", EgressIdempotencyRecord{Fingerprint: "prepared-fp", EgressID: prepared.EgressId}, prepared); err != nil || !created {
+		t.Fatalf("atomic prepared reservation created=%v err=%v", created, err)
+	}
+	preparedInfo, err := store.LoadEgress(context.Background(), prepared.EgressId)
+	if err != nil || preparedInfo.RoomName != "prepared-room" || preparedInfo.RoomId != "RM_room" {
+		t.Fatalf("prepared state=%v err=%v", preparedInfo, err)
+	}
+	conflict := proto.Clone(prepared).(*rpc.StartEgressRequest)
+	conflict.Request = &rpc.StartEgressRequest_Egress{Egress: &livekit.StartEgressRequest{RoomName: "different-room"}}
+	if _, _, err = store.ReserveEgressStart(context.Background(), "conflicting-key", EgressIdempotencyRecord{Fingerprint: "conflict", EgressID: prepared.EgressId}, conflict); err == nil {
+		t.Fatal("expected prepared state identity conflict")
+	}
+	if _, found, err := store.LookupEgressIdempotency(context.Background(), "conflicting-key"); err != nil || found {
+		t.Fatalf("failed prepared reservation leaked key: found=%v err=%v", found, err)
+	}
+}
+
+func TestPostgresEgressRejectsInvalidV2Shape(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "egress_invalid_v2_" + time.Now().UTC().Format("150405000000")
+	if _, err = admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &PostgresEgressStore{db: db}
+	if err = store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`ALTER TABLE livekit_egress_state ALTER COLUMN status TYPE text USING status::text`); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(context.Background()); err == nil {
+		t.Fatal("invalid v2 column type was accepted")
+	}
+	if _, err = db.Exec(`ALTER TABLE livekit_egress_state ALTER COLUMN status TYPE integer USING status::integer; ALTER TABLE livekit_egress_state DROP CONSTRAINT livekit_egress_state_pkey CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(context.Background()); err == nil {
+		t.Fatal("v2 schema missing required primary/foreign keys was accepted")
 	}
 }
 

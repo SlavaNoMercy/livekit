@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 )
 
 //go:generate go run github.com/maxbrunsfeld/counterfeiter/v6 -generate
@@ -69,9 +70,14 @@ type EgressStore interface {
 // EgressIdempotencyStore keeps start-request keys alongside the EgressInfo
 // they identify. Implementations must make reservation atomic across servers.
 type EgressIdempotencyStore interface {
+	LookupEgressIdempotency(ctx context.Context, keyHash string) (record EgressIdempotencyRecord, found bool, err error)
 	ReserveEgressIdempotency(ctx context.Context, keyHash string, record EgressIdempotencyRecord) (existing EgressIdempotencyRecord, created bool, err error)
 	ReleaseEgressIdempotency(ctx context.Context, keyHash string, egressID string) error
 	CompleteEgressIdempotency(ctx context.Context, egressID string, endedAt time.Time) error
+}
+
+type EgressStartReservationStore interface {
+	ReserveEgressStart(ctx context.Context, keyHash string, record EgressIdempotencyRecord, req *rpc.StartEgressRequest) (existing EgressIdempotencyRecord, created bool, err error)
 }
 
 type EgressIdempotencyRecord struct {
