@@ -69,6 +69,7 @@ type EgressStore interface {
 // EgressIdempotencyStore keeps start-request keys alongside the EgressInfo
 // they identify. Implementations must make reservation atomic across servers.
 type EgressIdempotencyStore interface {
+	LookupEgressIdempotency(ctx context.Context, keyHash string) (record EgressIdempotencyRecord, found bool, err error)
 	ReserveEgressIdempotency(ctx context.Context, keyHash string, record EgressIdempotencyRecord) (existing EgressIdempotencyRecord, created bool, err error)
 	ReleaseEgressIdempotency(ctx context.Context, keyHash string, egressID string) error
 	CompleteEgressIdempotency(ctx context.Context, egressID string, endedAt time.Time) error

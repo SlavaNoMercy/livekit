@@ -91,6 +91,11 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 	if req == nil || req.GetIdempotencyKey() == "" {
 		return nil, twirp.NewError(twirp.InvalidArgument, "idempotency_key is required")
 	}
+	// Authorize every attempt before reading or creating the durable key. A key
+	// is not an authorization grant and may outlive its room.
+	if err := EnsureRecordPermission(ctx); err != nil {
+		return nil, twirpAuthError(err)
+	}
 	sourceType, outputType := egress.GetTypes(&livekit.EgressInfo_Egress{Egress: req})
 	fields := []any{"room", req.RoomName, "sourceType", sourceType, "outputType", outputType}
 	defer func() { AppendLogFields(ctx, fields...) }()
@@ -106,6 +111,11 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		return nil, err
 	}
 	keyHash := egressIdempotencyKeyHash(apiKey, req.GetIdempotencyKey())
+	if existing, found, err := s.idempotency.LookupEgressIdempotency(ctx, keyHash); err != nil {
+		return nil, err
+	} else if found {
+		return s.replayEgressStart(ctx, existing, fingerprint)
+	}
 	egressID, idFromCtx := EgressID(ctx)
 	if !idFromCtx {
 		egressID = guid.New(utils.EgressPrefix)
@@ -113,6 +123,24 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 	}
 	if !idFromCtx {
 		fields = append(fields, "egressID", egressID)
+	}
+	startReq := &rpc.StartEgressRequest{EgressId: egressID, IdempotencyKey: req.GetIdempotencyKey(), Request: &rpc.StartEgressRequest_Egress{Egress: req}}
+	if s.launcher == nil {
+		return nil, ErrEgressNotConnected
+	}
+	if preflight, ok := s.launcher.(interface {
+		PreflightEgress(context.Context, *rpc.StartEgressRequest) error
+	}); ok {
+		if err := preflight.PreflightEgress(ctx, startReq); err != nil {
+			// A concurrent call may have reserved the key while this request was
+			// checking the room. Let the atomic reservation remain the arbiter.
+			if existing, found, lookupErr := s.idempotency.LookupEgressIdempotency(ctx, keyHash); lookupErr != nil {
+				return nil, lookupErr
+			} else if found {
+				return s.replayEgressStart(ctx, existing, fingerprint)
+			}
+			return nil, err
+		}
 	}
 	existing, created, err := s.idempotency.ReserveEgressIdempotency(ctx, keyHash, EgressIdempotencyRecord{
 		Fingerprint: fingerprint,
@@ -122,31 +150,25 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		return nil, err
 	}
 	if !created {
-		if existing.Fingerprint != fingerprint {
-			return nil, twirp.NewError(twirp.InvalidArgument, "idempotency_key was already used with a different request")
-		}
-		info, err := s.io.GetEgress(ctx, &rpc.GetEgressRequest{EgressId: existing.EgressID})
-		if err != nil {
-			return nil, twirp.NewError(twirp.Unavailable, "request with this idempotency_key is still starting")
-		}
-		return info, nil
+		return s.replayEgressStart(ctx, existing, fingerprint)
 	}
-	info, err := s.startEgress(ctx, &rpc.StartEgressRequest{
-		EgressId:       egressID,
-		IdempotencyKey: req.GetIdempotencyKey(),
-		Request: &rpc.StartEgressRequest_Egress{
-			Egress: req,
-		},
-	})
+	info, err := s.launcher.StartEgress(ctx, startReq)
 	if err != nil {
-		if _, postgresMode := s.idempotency.(interface {
-			PrepareEgress(context.Context, *rpc.StartEgressRequest) error
-		}); !postgresMode {
-			if releaseErr := s.idempotency.ReleaseEgressIdempotency(ctx, keyHash, egressID); releaseErr != nil {
-				logger.Errorw("could not release failed egress idempotency reservation", releaseErr, "egressID", egressID)
-			}
-		}
+		// The launcher RPC may have been accepted even when its response or
+		// follow-up callback failed. Keep the key bound to this Egress ID so a
+		// public replay can never dispatch a second worker request.
 		return nil, err
+	}
+	return info, nil
+}
+
+func (s *EgressService) replayEgressStart(ctx context.Context, record EgressIdempotencyRecord, fingerprint string) (*livekit.EgressInfo, error) {
+	if record.Fingerprint != fingerprint {
+		return nil, twirp.NewError(twirp.InvalidArgument, "idempotency_key was already used with a different request")
+	}
+	info, err := s.io.GetEgress(ctx, &rpc.GetEgressRequest{EgressId: record.EgressID})
+	if err != nil {
+		return nil, twirp.NewError(twirp.Unavailable, "request with this idempotency_key is still starting")
 	}
 	return info, nil
 }
@@ -287,8 +309,35 @@ func (s *EgressService) startEgress(ctx context.Context, req *rpc.StartEgressReq
 }
 
 func (s *egressLauncher) StartEgress(ctx context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
+	if err := s.PreflightEgress(ctx, req); err != nil {
+		return nil, err
+	}
+	if pg, ok := s.egressStore.(interface {
+		PrepareEgress(context.Context, *rpc.StartEgressRequest) error
+	}); ok {
+		if err := pg.PrepareEgress(ctx, req); err != nil {
+			return nil, err
+		}
+	}
+	info, err := s.client.StartEgress(ctx, "", req)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.io.CreateEgress(ctx, info)
+	if err != nil {
+		logger.Errorw("failed to create egress", err)
+		if _, postgresMode := s.egressStore.(interface {
+			PrepareEgress(context.Context, *rpc.StartEgressRequest) error
+		}); postgresMode {
+			return nil, err
+		}
+	}
+	return info, nil
+}
+
+func (s *egressLauncher) PreflightEgress(ctx context.Context, req *rpc.StartEgressRequest) error {
 	if s.client == nil {
-		return nil, ErrEgressNotConnected
+		return ErrEgressNotConnected
 	}
 
 	// Ensure we have an Egress ID
@@ -316,35 +365,12 @@ func (s *egressLauncher) StartEgress(ctx context.Context, req *rpc.StartEgressRe
 		if roomName != "" {
 			room, _, err := s.store.LoadRoom(ctx, livekit.RoomName(roomName), false)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			req.RoomId = room.Sid
 		}
 	}
-	if pg, ok := s.egressStore.(interface {
-		PrepareEgress(context.Context, *rpc.StartEgressRequest) error
-	}); ok {
-		if err := pg.PrepareEgress(ctx, req); err != nil {
-			return nil, err
-		}
-	}
-
-	info, err := s.client.StartEgress(ctx, "", req)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = s.io.CreateEgress(ctx, info)
-	if err != nil {
-		logger.Errorw("failed to create egress", err)
-		if _, postgresMode := s.egressStore.(interface {
-			PrepareEgress(context.Context, *rpc.StartEgressRequest) error
-		}); postgresMode {
-			return nil, err
-		}
-	}
-
-	return info, nil
+	return nil
 }
 
 type LayoutMetadata struct {

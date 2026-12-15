@@ -55,6 +55,10 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 		return fmt.Errorf("postgres egress schema version %d is newer than supported version 2", version)
 	}
 	if version == 0 {
+		var hadState bool
+		if err = tx.QueryRowContext(ctx, `SELECT to_regclass('livekit_egress_state') IS NOT NULL`).Scan(&hadState); err != nil {
+			return err
+		}
 		statements := []string{
 			`CREATE TABLE IF NOT EXISTS livekit_egress_state (egress_id text PRIMARY KEY, room_name text NOT NULL DEFAULT '', request_type text NOT NULL DEFAULT '', status integer NOT NULL, info bytea NOT NULL, revision bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(), create_accepted boolean NOT NULL DEFAULT false)`,
 			`CREATE INDEX IF NOT EXISTS livekit_egress_state_room ON livekit_egress_state(room_name)`,
@@ -64,6 +68,17 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 		}
 		for _, q := range statements {
 			if _, err = tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		// The historical standalone SQL file created v1 tables without a
+		// version marker. Upgrade that shape in place and mark old rows as
+		// already observed by telemetry. Fresh rows keep the false default.
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE livekit_egress_state ADD COLUMN IF NOT EXISTS create_accepted boolean NOT NULL DEFAULT false`); err != nil {
+			return err
+		}
+		if hadState {
+			if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET create_accepted=true`); err != nil {
 				return err
 			}
 		}
@@ -81,6 +96,20 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 		if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_schema_version SET version=2 WHERE version=1`); err != nil {
 			return err
 		}
+	}
+	// A version row is only trustworthy when the complete v2 shape is present.
+	// This also makes hand-applied or interrupted schemas fail during startup,
+	// before any callback can rely on missing columns or tables.
+	var missing int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (VALUES
+	 ('livekit_egress_state','egress_id'),('livekit_egress_state','room_name'),('livekit_egress_state','request_type'),('livekit_egress_state','status'),('livekit_egress_state','info'),('livekit_egress_state','revision'),('livekit_egress_state','created_at'),('livekit_egress_state','ended_at'),('livekit_egress_state','updated_at'),('livekit_egress_state','create_accepted'),
+	 ('livekit_egress_keys','key_hash'),('livekit_egress_keys','fingerprint'),('livekit_egress_keys','egress_id'),('livekit_egress_keys','created_at'),('livekit_egress_keys','expires_at'),
+	 ('livekit_egress_history','egress_id'),('livekit_egress_history','revision'),('livekit_egress_history','status'),('livekit_egress_history','updated_at')
+	) AS required(table_name,column_name) WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema() AND c.table_name=required.table_name AND c.column_name=required.column_name)`).Scan(&missing); err != nil {
+		return err
+	}
+	if missing != 0 {
+		return fmt.Errorf("postgres egress schema is incomplete: %d required columns are missing", missing)
 	}
 	return tx.Commit()
 }
@@ -408,6 +437,14 @@ func (s *PostgresEgressStore) ReserveEgressIdempotency(ctx context.Context, key 
 		return old, false, nil
 	}
 	return r, true, tx.Commit()
+}
+func (s *PostgresEgressStore) LookupEgressIdempotency(ctx context.Context, key string) (EgressIdempotencyRecord, bool, error) {
+	var r EgressIdempotencyRecord
+	err := s.db.QueryRowContext(ctx, `SELECT fingerprint,egress_id FROM livekit_egress_keys WHERE key_hash=$1`, key).Scan(&r.Fingerprint, &r.EgressID)
+	if err == sql.ErrNoRows {
+		return EgressIdempotencyRecord{}, false, nil
+	}
+	return r, err == nil, err
 }
 func (s *PostgresEgressStore) ReleaseEgressIdempotency(context.Context, string, string) error {
 	return errors.New("postgres egress idempotency reservations are durable and cannot be released")
