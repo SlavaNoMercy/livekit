@@ -13,6 +13,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/livekit/livekit-server/pkg/telemetry/telemetryfakes"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -442,6 +443,64 @@ CREATE TABLE livekit_egress_history (egress_id text NOT NULL REFERENCES livekit_
 	}
 	if newAccepted {
 		t.Fatal("new reservation must retain false telemetry marker")
+	}
+	prepared := &rpc.StartEgressRequest{EgressId: "eg_prepared", RoomId: "RM_room", Request: &rpc.StartEgressRequest_Egress{Egress: &livekit.StartEgressRequest{RoomName: "prepared-room"}}}
+	if _, created, err := store.ReserveEgressStart(context.Background(), "prepared-key", EgressIdempotencyRecord{Fingerprint: "prepared-fp", EgressID: prepared.EgressId}, prepared); err != nil || !created {
+		t.Fatalf("atomic prepared reservation created=%v err=%v", created, err)
+	}
+	preparedInfo, err := store.LoadEgress(context.Background(), prepared.EgressId)
+	if err != nil || preparedInfo.RoomName != "prepared-room" || preparedInfo.RoomId != "RM_room" {
+		t.Fatalf("prepared state=%v err=%v", preparedInfo, err)
+	}
+	conflict := proto.Clone(prepared).(*rpc.StartEgressRequest)
+	conflict.Request = &rpc.StartEgressRequest_Egress{Egress: &livekit.StartEgressRequest{RoomName: "different-room"}}
+	if _, _, err = store.ReserveEgressStart(context.Background(), "conflicting-key", EgressIdempotencyRecord{Fingerprint: "conflict", EgressID: prepared.EgressId}, conflict); err == nil {
+		t.Fatal("expected prepared state identity conflict")
+	}
+	if _, found, err := store.LookupEgressIdempotency(context.Background(), "conflicting-key"); err != nil || found {
+		t.Fatalf("failed prepared reservation leaked key: found=%v err=%v", found, err)
+	}
+}
+
+func TestPostgresEgressRejectsInvalidV2Shape(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	schema := "egress_invalid_v2_" + time.Now().UTC().Format("150405000000")
+	if _, err = admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("pgx", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &PostgresEgressStore{db: db}
+	if err = store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`ALTER TABLE livekit_egress_state ALTER COLUMN status TYPE text USING status::text`); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(context.Background()); err == nil {
+		t.Fatal("invalid v2 column type was accepted")
+	}
+	if _, err = db.Exec(`ALTER TABLE livekit_egress_state ALTER COLUMN status TYPE integer USING status::integer; ALTER TABLE livekit_egress_state DROP CONSTRAINT livekit_egress_state_pkey CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(context.Background()); err == nil {
+		t.Fatal("v2 schema missing required primary/foreign keys was accepted")
 	}
 }
 

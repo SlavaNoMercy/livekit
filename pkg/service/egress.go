@@ -142,17 +142,31 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 			return nil, err
 		}
 	}
-	existing, created, err := s.idempotency.ReserveEgressIdempotency(ctx, keyHash, EgressIdempotencyRecord{
+	record := EgressIdempotencyRecord{
 		Fingerprint: fingerprint,
 		EgressID:    egressID,
-	})
+	}
+	var existing EgressIdempotencyRecord
+	var created bool
+	if store, ok := s.idempotency.(EgressStartReservationStore); ok {
+		existing, created, err = store.ReserveEgressStart(ctx, keyHash, record, startReq)
+	} else {
+		existing, created, err = s.idempotency.ReserveEgressIdempotency(ctx, keyHash, record)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if !created {
 		return s.replayEgressStart(ctx, existing, fingerprint)
 	}
-	info, err := s.launcher.StartEgress(ctx, startReq)
+	var info *livekit.EgressInfo
+	if prepared, ok := s.launcher.(interface {
+		StartReservedEgress(context.Context, *rpc.StartEgressRequest) (*livekit.EgressInfo, error)
+	}); ok {
+		info, err = prepared.StartReservedEgress(ctx, startReq)
+	} else {
+		info, err = s.launcher.StartEgress(ctx, startReq)
+	}
 	if err != nil {
 		// The launcher RPC may have been accepted even when its response or
 		// follow-up callback failed. Keep the key bound to this Egress ID so a
@@ -319,6 +333,14 @@ func (s *egressLauncher) StartEgress(ctx context.Context, req *rpc.StartEgressRe
 			return nil, err
 		}
 	}
+	return s.dispatchEgress(ctx, req)
+}
+
+func (s *egressLauncher) StartReservedEgress(ctx context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
+	return s.dispatchEgress(ctx, req)
+}
+
+func (s *egressLauncher) dispatchEgress(ctx context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
 	info, err := s.client.StartEgress(ctx, "", req)
 	if err != nil {
 		return nil, err

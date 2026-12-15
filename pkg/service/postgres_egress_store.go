@@ -111,6 +111,41 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 	if missing != 0 {
 		return fmt.Errorf("postgres egress schema is incomplete: %d required columns are missing", missing)
 	}
+	var malformed int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (VALUES
+	 ('livekit_egress_state','egress_id','text',true),('livekit_egress_state','room_name','text',true),('livekit_egress_state','request_type','text',true),('livekit_egress_state','status','integer',true),('livekit_egress_state','info','bytea',true),('livekit_egress_state','revision','bigint',true),('livekit_egress_state','created_at','timestamp with time zone',true),('livekit_egress_state','ended_at','timestamp with time zone',false),('livekit_egress_state','updated_at','timestamp with time zone',true),('livekit_egress_state','create_accepted','boolean',true),
+	 ('livekit_egress_keys','key_hash','text',true),('livekit_egress_keys','fingerprint','text',true),('livekit_egress_keys','egress_id','text',true),('livekit_egress_keys','created_at','timestamp with time zone',true),('livekit_egress_keys','expires_at','timestamp with time zone',false),
+	 ('livekit_egress_history','egress_id','text',true),('livekit_egress_history','revision','bigint',true),('livekit_egress_history','status','integer',true),('livekit_egress_history','updated_at','timestamp with time zone',true)
+	) AS expected(table_name,column_name,data_type,not_null) WHERE NOT EXISTS (
+	 SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace JOIN pg_attribute a ON a.attrelid=t.oid
+	 WHERE n.nspname=current_schema() AND t.relname=expected.table_name AND a.attname=expected.column_name AND a.attnum>0 AND NOT a.attisdropped
+	 AND format_type(a.atttypid,a.atttypmod)=expected.data_type AND a.attnotnull=expected.not_null
+	)`).Scan(&malformed); err != nil {
+		return err
+	}
+	if malformed != 0 {
+		return fmt.Errorf("postgres egress schema has %d columns with an invalid type or nullability", malformed)
+	}
+	var constraintsMissing int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (VALUES
+	 ('livekit_egress_state','p','egress_id'),('livekit_egress_keys','p','key_hash'),('livekit_egress_keys','u','egress_id'),('livekit_egress_history','p','egress_id,revision')
+	) AS expected(table_name,contype,columns) WHERE NOT EXISTS (
+	 SELECT 1 FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+	 WHERE n.nspname=current_schema() AND t.relname=expected.table_name AND c.contype=expected.contype
+	 AND (SELECT string_agg(a.attname,',' ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(attnum,ord) JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.attnum)=expected.columns
+	)`).Scan(&constraintsMissing); err != nil {
+		return err
+	}
+	if constraintsMissing != 0 {
+		return fmt.Errorf("postgres egress schema is missing %d required primary or unique constraints", constraintsMissing)
+	}
+	var missingForeignKeys int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (VALUES ('livekit_egress_keys'),('livekit_egress_history')) expected(table_name) WHERE NOT EXISTS(SELECT 1 FROM pg_constraint c JOIN pg_class src ON src.oid=c.conrelid JOIN pg_namespace sn ON sn.oid=src.relnamespace JOIN pg_class dst ON dst.oid=c.confrelid JOIN pg_namespace dn ON dn.oid=dst.relnamespace WHERE c.contype='f' AND sn.nspname=current_schema() AND src.relname=expected.table_name AND dn.nspname=current_schema() AND dst.relname='livekit_egress_state' AND (SELECT string_agg(a.attname,',' ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(attnum,ord) JOIN pg_attribute a ON a.attrelid=src.oid AND a.attnum=k.attnum)='egress_id' AND (SELECT string_agg(a.attname,',' ORDER BY k.ord) FROM unnest(c.confkey) WITH ORDINALITY k(attnum,ord) JOIN pg_attribute a ON a.attrelid=dst.oid AND a.attnum=k.attnum)='egress_id' AND c.confdeltype='c')`).Scan(&missingForeignKeys); err != nil {
+		return err
+	}
+	if missingForeignKeys != 0 {
+		return fmt.Errorf("postgres egress schema is missing %d cascading Egress foreign keys", missingForeignKeys)
+	}
 	return tx.Commit()
 }
 
@@ -406,17 +441,31 @@ func validEgressTransition(from, to livekit.EgressStatus) bool {
 }
 
 func (s *PostgresEgressStore) ReserveEgressIdempotency(ctx context.Context, key string, r EgressIdempotencyRecord) (EgressIdempotencyRecord, bool, error) {
+	return s.reserveEgressIdempotency(ctx, key, r, nil)
+}
+
+func (s *PostgresEgressStore) ReserveEgressStart(ctx context.Context, key string, r EgressIdempotencyRecord, req *rpc.StartEgressRequest) (EgressIdempotencyRecord, bool, error) {
+	return s.reserveEgressIdempotency(ctx, key, r, req)
+}
+
+func (s *PostgresEgressStore) reserveEgressIdempotency(ctx context.Context, key string, r EgressIdempotencyRecord, req *rpc.StartEgressRequest) (EgressIdempotencyRecord, bool, error) {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return EgressIdempotencyRecord{}, false, e
 	}
 	defer tx.Rollback()
 	starting := &livekit.EgressInfo{EgressId: r.EgressID, Status: livekit.EgressStatus_EGRESS_STARTING}
+	kind, room := "", ""
+	if req != nil {
+		kind, room = egressRequestIdentity(req)
+		starting.RoomId = req.RoomId
+		starting.RoomName = room
+	}
 	info, e := proto.Marshal(starting)
 	if e != nil {
 		return EgressIdempotencyRecord{}, false, e
 	}
-	_, e = tx.ExecContext(ctx, `INSERT INTO livekit_egress_state(egress_id,status,info) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, r.EgressID, livekit.EgressStatus_EGRESS_STARTING, info)
+	_, e = tx.ExecContext(ctx, `INSERT INTO livekit_egress_state(egress_id,room_name,request_type,status,info) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, r.EgressID, room, kind, livekit.EgressStatus_EGRESS_STARTING, info)
 	if e != nil {
 		return EgressIdempotencyRecord{}, false, e
 	}
@@ -435,6 +484,19 @@ func (s *PostgresEgressStore) ReserveEgressIdempotency(ctx context.Context, key 
 			return old, false, e
 		}
 		return old, false, nil
+	}
+	if req != nil {
+		var oldRoom, oldKind string
+		e = tx.QueryRowContext(ctx, `SELECT room_name,request_type FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, r.EgressID).Scan(&oldRoom, &oldKind)
+		if e != nil {
+			return EgressIdempotencyRecord{}, false, e
+		}
+		if (oldRoom != "" && oldRoom != room) || (oldKind != "" && oldKind != kind) {
+			return EgressIdempotencyRecord{}, false, fmt.Errorf("egress %s reservation identity conflict", r.EgressID)
+		}
+		if _, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN room_name='' THEN $2 ELSE room_name END,request_type=CASE WHEN request_type='' THEN $3 ELSE request_type END,info=CASE WHEN room_name='' OR request_type='' THEN $4 ELSE info END WHERE egress_id=$1`, r.EgressID, room, kind, info); e != nil {
+			return EgressIdempotencyRecord{}, false, e
+		}
 	}
 	return r, true, tx.Commit()
 }
