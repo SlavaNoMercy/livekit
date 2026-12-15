@@ -54,6 +54,7 @@ type EgressService struct {
 
 type egressLauncher struct {
 	client      rpc.EgressClient
+	startClient rpc.EgressInternalClient
 	io          IOClient
 	store       ServiceStore
 	egressStore EgressStore
@@ -75,12 +76,13 @@ func NewEgressService(
 	}
 }
 
-func NewEgressLauncher(client rpc.EgressClient, io IOClient, store ServiceStore, egressStore EgressStore) rtc.EgressLauncher {
+func NewEgressLauncher(client rpc.EgressClient, startClient rpc.EgressInternalClient, io IOClient, store ServiceStore, egressStore EgressStore) rtc.EgressLauncher {
 	if client == nil {
 		return nil
 	}
 	return &egressLauncher{
 		client:      client,
+		startClient: startClient,
 		io:          io,
 		store:       store,
 		egressStore: egressStore,
@@ -168,6 +170,14 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		info, err = s.launcher.StartEgress(ctx, startReq)
 	}
 	if err != nil {
+		var noDispatch *egressStartNoDispatchExhausted
+		if errors.As(err, &noDispatch) {
+			if failures, ok := s.idempotency.(EgressStartFailureStore); ok {
+				if _, failErr := failures.FailEgressStartIfUnstarted(ctx, egressID, noDispatch.cause.Error(), time.Now()); failErr != nil {
+					return nil, fmt.Errorf("start egress dispatch exhausted and failed to persist terminal state for %s: %w", egressID, failErr)
+				}
+			}
+		}
 		// The launcher RPC may have been accepted even when its response or
 		// follow-up callback failed. Keep the key bound to this Egress ID so a
 		// public replay can never dispatch a second worker request.
@@ -341,7 +351,19 @@ func (s *egressLauncher) StartReservedEgress(ctx context.Context, req *rpc.Start
 }
 
 func (s *egressLauncher) dispatchEgress(ctx context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
-	info, err := s.client.StartEgress(ctx, "", req)
+	var info *livekit.EgressInfo
+	var err error
+	if s.startClient != nil {
+		err = dispatchStartEgress(ctx, func(callCtx context.Context) error {
+			var callErr error
+			info, callErr = s.startClient.StartEgress(callCtx, "", req,
+				psrpc.WithSelectionOpts(psrpc.SelectionOpts{MaximumAffinity: 1, AffinityTimeout: time.Second, ShortCircuitTimeout: 500 * time.Millisecond}),
+			)
+			return callErr
+		}, startEgressRetryWait)
+	} else {
+		info, err = s.client.StartEgress(ctx, "", req)
+	}
 	if err != nil {
 		return nil, err
 	}
