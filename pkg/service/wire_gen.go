@@ -7,6 +7,7 @@
 package service
 
 import (
+	"database/sql"
 	"fmt"
 	"github.com/livekit/livekit-server/pkg/agent"
 	"github.com/livekit/livekit-server/pkg/agent/endpoint"
@@ -29,6 +30,10 @@ import (
 	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 	"os"
+)
+
+import (
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // Injectors from wire.go:
@@ -69,7 +74,14 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	if err != nil {
 		return nil, err
 	}
-	egressStore := getEgressStore(objectStore)
+	db, err := createPostgresDB(conf)
+	if err != nil {
+		return nil, err
+	}
+	egressStore, err := getEgressStore(conf, objectStore, db)
+	if err != nil {
+		return nil, err
+	}
 	ingressStore := getIngressStore(objectStore)
 	sipStore := getSIPStore(objectStore)
 	keyProvider, err := createKeyProvider(conf)
@@ -86,7 +98,7 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	if err != nil {
 		return nil, err
 	}
-	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService, objectStore)
+	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService, objectStore, egressStore)
 	topicFormatter := rpc.NewTopicFormatter()
 	v2, err := rpc.NewTypedRoomClient(clientParams)
 	if err != nil {
@@ -272,12 +284,30 @@ func getMessageBus(rc redis.UniversalClient, psrpcConf rpc.PSRPCConfig) psrpc.Me
 	return redisbus.New(rc, opts...)
 }
 
-func getEgressStore(s ObjectStore) EgressStore {
+func createPostgresDB(conf *config.Config) (*sql.DB, error) {
+	if conf.Postgres.DSN == "" {
+		return nil, nil
+	}
+	db, err := sql.Open("pgx", conf.Postgres.DSN)
+	if err != nil {
+		return nil, err
+	}
+	if err = db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect postgres egress store: %w", err)
+	}
+	return db, nil
+}
+
+func getEgressStore(conf *config.Config, s ObjectStore, db *sql.DB) (EgressStore, error) {
+	if conf.Postgres.DSN != "" {
+		return NewPostgresEgressStore(db)
+	}
 	switch store := s.(type) {
 	case *RedisStore:
-		return store
+		return store, nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 

@@ -53,9 +53,10 @@ type EgressService struct {
 }
 
 type egressLauncher struct {
-	client rpc.EgressClient
-	io     IOClient
-	store  ServiceStore
+	client      rpc.EgressClient
+	io          IOClient
+	store       ServiceStore
+	egressStore EgressStore
 }
 
 func NewEgressService(
@@ -74,14 +75,15 @@ func NewEgressService(
 	}
 }
 
-func NewEgressLauncher(client rpc.EgressClient, io IOClient, store ServiceStore) rtc.EgressLauncher {
+func NewEgressLauncher(client rpc.EgressClient, io IOClient, store ServiceStore, egressStore EgressStore) rtc.EgressLauncher {
 	if client == nil {
 		return nil
 	}
 	return &egressLauncher{
-		client: client,
-		io:     io,
-		store:  store,
+		client:      client,
+		io:          io,
+		store:       store,
+		egressStore: egressStore,
 	}
 }
 
@@ -137,9 +139,6 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		},
 	})
 	if err != nil {
-		if releaseErr := s.idempotency.ReleaseEgressIdempotency(ctx, keyHash, egressID); releaseErr != nil {
-			logger.Errorw("could not release failed egress idempotency reservation", releaseErr, "egressID", egressID)
-		}
 		return nil, err
 	}
 	return info, nil
@@ -315,6 +314,13 @@ func (s *egressLauncher) StartEgress(ctx context.Context, req *rpc.StartEgressRe
 			req.RoomId = room.Sid
 		}
 	}
+	if pg, ok := s.egressStore.(interface {
+		PrepareEgress(context.Context, *rpc.StartEgressRequest) error
+	}); ok {
+		if err := pg.PrepareEgress(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 
 	info, err := s.client.StartEgress(ctx, "", req)
 	if err != nil {
@@ -324,6 +330,11 @@ func (s *egressLauncher) StartEgress(ctx context.Context, req *rpc.StartEgressRe
 	_, err = s.io.CreateEgress(ctx, info)
 	if err != nil {
 		logger.Errorw("failed to create egress", err)
+		if _, postgresMode := s.egressStore.(interface {
+			PrepareEgress(context.Context, *rpc.StartEgressRequest) error
+		}); postgresMode {
+			return nil, err
+		}
 	}
 
 	return info, nil
