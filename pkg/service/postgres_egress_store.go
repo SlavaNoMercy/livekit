@@ -516,6 +516,54 @@ func (s *PostgresEgressStore) CompleteEgressIdempotency(ctx context.Context, id 
 	return e
 }
 
+// FailEgressStartIfUnstarted records a terminal result only while the durable
+// reservation remains STARTING. The row lock serializes this with callbacks;
+// a callback that already moved the row to ACTIVE or terminal wins.
+func (s *PostgresEgressStore) FailEgressStartIfUnstarted(ctx context.Context, id, reason string, endedAt time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var status int32
+	var revision int64
+	var raw []byte
+	var createAccepted bool
+	if err = tx.QueryRowContext(ctx, `SELECT status,revision,info,create_accepted FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, id).Scan(&status, &revision, &raw, &createAccepted); err != nil {
+		if err == sql.ErrNoRows {
+			return false, ErrEgressNotFound
+		}
+		return false, err
+	}
+	if livekit.EgressStatus(status) != livekit.EgressStatus_EGRESS_STARTING || createAccepted {
+		return false, tx.Commit()
+	}
+	info := new(livekit.EgressInfo)
+	if err = proto.Unmarshal(raw, info); err != nil {
+		return false, err
+	}
+	info.Status = livekit.EgressStatus_EGRESS_FAILED
+	info.Error = reason
+	info.EndedAt = endedAt.UnixNano()
+	encoded, err := proto.Marshal(redactEgressInfo(info))
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET status=$2,info=$3,revision=$4,updated_at=now(),ended_at=$5 WHERE egress_id=$1`, id, info.Status, encoded, revision+1, endedAt); err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO livekit_egress_history(egress_id,revision,status,updated_at) VALUES($1,$2,$3,now())`, id, revision+1, info.Status); err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_keys SET expires_at=$2 WHERE egress_id=$1`, id, endedAt.Add(24*time.Hour)); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *PostgresEgressStore) CleanExpired(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM livekit_egress_state WHERE ended_at IS NOT NULL AND ended_at <= now() - interval '24 hours'`)
 	return err

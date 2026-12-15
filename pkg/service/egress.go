@@ -170,6 +170,14 @@ func (s *EgressService) StartEgress(ctx context.Context, req *livekit.StartEgres
 		info, err = s.launcher.StartEgress(ctx, startReq)
 	}
 	if err != nil {
+		var noDispatch *egressStartNoDispatchExhausted
+		if errors.As(err, &noDispatch) {
+			if failures, ok := s.idempotency.(EgressStartFailureStore); ok {
+				if _, failErr := failures.FailEgressStartIfUnstarted(ctx, egressID, noDispatch.cause.Error(), time.Now()); failErr != nil {
+					return nil, fmt.Errorf("start egress dispatch exhausted and failed to persist terminal state for %s: %w", egressID, failErr)
+				}
+			}
+		}
 		// The launcher RPC may have been accepted even when its response or
 		// follow-up callback failed. Keep the key bound to this Egress ID so a
 		// public replay can never dispatch a second worker request.

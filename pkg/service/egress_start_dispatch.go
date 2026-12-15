@@ -8,10 +8,18 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/livekit/psrpc"
 )
+
+type egressStartNoDispatchExhausted struct{ cause error }
+
+func (e *egressStartNoDispatchExhausted) Error() string {
+	return fmt.Sprintf("egress start was not dispatched after retries: %v", e.cause)
+}
+func (e *egressStartNoDispatchExhausted) Unwrap() error { return e.cause }
 
 const (
 	startEgressMaxAttempts = 3
@@ -35,8 +43,11 @@ func dispatchStartEgress(ctx context.Context, call func(context.Context) error, 
 			return err
 		}
 		err := call(ctx)
-		if err == nil || !retryableStartEgressNoDispatch(err) || attempt >= startEgressMaxAttempts {
+		if err == nil || !retryableStartEgressNoDispatch(err) {
 			return err
+		}
+		if attempt >= startEgressMaxAttempts {
+			return &egressStartNoDispatchExhausted{cause: err}
 		}
 		timer := time.NewTimer(wait)
 		select {

@@ -80,6 +80,10 @@ type EgressStartReservationStore interface {
 	ReserveEgressStart(ctx context.Context, keyHash string, record EgressIdempotencyRecord, req *rpc.StartEgressRequest) (existing EgressIdempotencyRecord, created bool, err error)
 }
 
+type EgressStartFailureStore interface {
+	FailEgressStartIfUnstarted(ctx context.Context, egressID, reason string, endedAt time.Time) (bool, error)
+}
+
 type EgressIdempotencyRecord struct {
 	Fingerprint string `json:"fingerprint"`
 	EgressID    string `json:"egress_id"`
