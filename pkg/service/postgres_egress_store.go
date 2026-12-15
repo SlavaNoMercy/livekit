@@ -307,14 +307,18 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	}
 	if old == int32(info.Status) {
 		if proto.Equal(previous, redactEgressInfo(info)) || !placeholder && previous.UpdatedAt != 0 && info.UpdatedAt != 0 && info.UpdatedAt <= previous.UpdatedAt {
-			if allowCreate && !createAccepted {
-				if _, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET create_accepted=true WHERE egress_id=$1`, info.EgressId); e != nil {
+			firstCreate := allowCreate && !createAccepted
+			// The redacted snapshot intentionally omits Request. Preserve the
+			// first compatible known type even when that snapshot is otherwise an
+			// exact duplicate, so a later conflicting type cannot claim identity.
+			if firstCreate || oldType == "" && newType != "unknown" || oldType == "unknown" && newType != "unknown" {
+				if _, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET request_type=CASE WHEN (request_type='' OR request_type='unknown') AND $2<>'unknown' THEN $2 ELSE request_type END,create_accepted=create_accepted OR $3 WHERE egress_id=$1`, info.EgressId, newType, allowCreate); e != nil {
 					return false, false, e
 				}
 				if e = tx.Commit(); e != nil {
 					return false, false, e
 				}
-				return true, false, nil
+				return firstCreate, false, nil
 			}
 			return false, false, nil
 		}

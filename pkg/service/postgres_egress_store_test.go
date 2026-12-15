@@ -457,7 +457,9 @@ func TestPostgresEgressUnknownRequestTypeIsNotAuthoritative(t *testing.T) {
 			t.Fatalf("unknown callback changed request_type %q to %q", storedType, afterUnknown)
 		}
 		known := proto.Clone(noRequest).(*livekit.EgressInfo)
-		known.UpdatedAt = 101
+		// Request is redacted before persistence, so this has the exact same
+		// stored body and timestamp as the preceding callback without Request.
+		known.UpdatedAt = 100
 		known.Request = &livekit.EgressInfo_Web{Web: &livekit.WebEgressRequest{}}
 		if created, err := s.CreateEgress(ctx, known); err != nil || !created {
 			t.Fatalf("known Web callback after %q = created %v, err %v", storedType, created, err)
