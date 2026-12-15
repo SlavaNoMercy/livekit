@@ -273,7 +273,7 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 		return false, false, fmt.Errorf("egress %s room identity conflict", info.EgressId)
 	}
 	newType := egressInfoRequestType(info)
-	if oldType != "" && newType != "unknown" && oldType != newType {
+	if oldType != "" && oldType != "unknown" && newType != "unknown" && oldType != newType {
 		return false, false, fmt.Errorf("egress %s request type identity conflict", info.EgressId)
 	}
 	previous := new(livekit.EgressInfo)
@@ -331,7 +331,7 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	if info.EndedAt != 0 {
 		ended = time.Unix(0, info.EndedAt)
 	}
-	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN $2='' THEN room_name ELSE $2 END,request_type=CASE WHEN request_type='' THEN $8 ELSE request_type END,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6,create_accepted=create_accepted OR $7 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended, allowCreate, newType)
+	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN $2='' THEN room_name ELSE $2 END,request_type=CASE WHEN (request_type='' OR request_type='unknown') AND $8<>'unknown' THEN $8 ELSE request_type END,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6,create_accepted=create_accepted OR $7 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended, allowCreate, newType)
 	if e != nil {
 		return false, false, e
 	}

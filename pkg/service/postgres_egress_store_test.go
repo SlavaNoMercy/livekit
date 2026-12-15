@@ -419,3 +419,61 @@ func TestIOInfoServiceStopDrainsOperationsAndClosesOnce(t *testing.T) {
 		t.Fatal("operation accepted after Stop")
 	}
 }
+
+func TestPostgresEgressUnknownRequestTypeIsNotAuthoritative(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := NewPostgresEgressStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, storedType := range []string{"", "unknown"} {
+		id := "eg_unknown_type_" + storedType + "_" + time.Now().UTC().Format("150405000000")
+		info := &livekit.EgressInfo{EgressId: id, RoomName: "type-room", Status: livekit.EgressStatus_EGRESS_STARTING}
+		if err = s.StoreEgress(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.ExecContext(ctx, `UPDATE livekit_egress_state SET request_type=$2 WHERE egress_id=$1`, id, storedType); err != nil {
+			t.Fatal(err)
+		}
+		noRequest := proto.Clone(info).(*livekit.EgressInfo)
+		noRequest.UpdatedAt = 100
+		if accepted, _, err := s.ApplyEgressUpdate(ctx, noRequest); err != nil || !accepted {
+			t.Fatalf("no-Request callback type %q = accepted %v, err %v", storedType, accepted, err)
+		}
+		var afterUnknown string
+		if err = db.QueryRowContext(ctx, `SELECT request_type FROM livekit_egress_state WHERE egress_id=$1`, id).Scan(&afterUnknown); err != nil {
+			t.Fatal(err)
+		}
+		if afterUnknown != storedType {
+			t.Fatalf("unknown callback changed request_type %q to %q", storedType, afterUnknown)
+		}
+		known := proto.Clone(noRequest).(*livekit.EgressInfo)
+		known.UpdatedAt = 101
+		known.Request = &livekit.EgressInfo_Web{Web: &livekit.WebEgressRequest{}}
+		if created, err := s.CreateEgress(ctx, known); err != nil || !created {
+			t.Fatalf("known Web callback after %q = created %v, err %v", storedType, created, err)
+		}
+		var authoritative string
+		if err = db.QueryRowContext(ctx, `SELECT request_type FROM livekit_egress_state WHERE egress_id=$1`, id).Scan(&authoritative); err != nil {
+			t.Fatal(err)
+		}
+		if authoritative != "web" {
+			t.Fatalf("known type was not persisted: %q", authoritative)
+		}
+		conflict := proto.Clone(known).(*livekit.EgressInfo)
+		conflict.UpdatedAt = 102
+		conflict.Request = &livekit.EgressInfo_RoomComposite{RoomComposite: &livekit.RoomCompositeEgressRequest{}}
+		if _, err = s.CreateEgress(ctx, conflict); err == nil {
+			t.Fatal("conflicting known request type was accepted")
+		}
+	}
+}
