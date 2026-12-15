@@ -48,21 +48,29 @@ func (s *PostgresEgressStore) Migrate(ctx context.Context) error {
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
-	if version > 1 {
-		return fmt.Errorf("postgres egress schema version %d is newer than supported version 1", version)
+	if version > 2 {
+		return fmt.Errorf("postgres egress schema version %d is newer than supported version 2", version)
 	}
 	if version == 0 {
 		statements := []string{
-			`CREATE TABLE IF NOT EXISTS livekit_egress_state (egress_id text PRIMARY KEY, room_name text NOT NULL DEFAULT '', request_type text NOT NULL DEFAULT '', status integer NOT NULL, info bytea NOT NULL, revision bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now())`,
+			`CREATE TABLE IF NOT EXISTS livekit_egress_state (egress_id text PRIMARY KEY, room_name text NOT NULL DEFAULT '', request_type text NOT NULL DEFAULT '', status integer NOT NULL, info bytea NOT NULL, revision bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(), create_accepted boolean NOT NULL DEFAULT false)`,
 			`CREATE INDEX IF NOT EXISTS livekit_egress_state_room ON livekit_egress_state(room_name)`,
 			`CREATE TABLE IF NOT EXISTS livekit_egress_keys (key_hash text PRIMARY KEY, fingerprint text NOT NULL, egress_id text NOT NULL UNIQUE REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz)`,
 			`CREATE TABLE IF NOT EXISTS livekit_egress_history (egress_id text NOT NULL REFERENCES livekit_egress_state(egress_id) ON DELETE CASCADE, revision bigint NOT NULL, status integer NOT NULL, updated_at timestamptz NOT NULL, PRIMARY KEY(egress_id, revision))`,
-			`INSERT INTO livekit_egress_schema_version(version) VALUES (1)`,
+			`INSERT INTO livekit_egress_schema_version(version) VALUES (2)`,
 		}
 		for _, q := range statements {
 			if _, err = tx.ExecContext(ctx, q); err != nil {
 				return err
 			}
+		}
+	}
+	if version == 1 {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE livekit_egress_state ADD COLUMN IF NOT EXISTS create_accepted boolean NOT NULL DEFAULT false`); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE livekit_egress_schema_version SET version=2 WHERE version=1`); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -231,7 +239,7 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	inserted := false
 	if allowCreate {
 		kind := egressInfoRequestType(info)
-		res, execErr := tx.ExecContext(ctx, `INSERT INTO livekit_egress_state(egress_id,room_name,request_type,status,info) VALUES($1,$2,$3,$4,$5) ON CONFLICT(egress_id) DO NOTHING`, info.EgressId, info.RoomName, kind, info.Status, b)
+		res, execErr := tx.ExecContext(ctx, `INSERT INTO livekit_egress_state(egress_id,room_name,request_type,status,info,create_accepted) VALUES($1,$2,$3,$4,$5,true) ON CONFLICT(egress_id) DO NOTHING`, info.EgressId, info.RoomName, kind, info.Status, b)
 		e = execErr
 		if e != nil {
 			return false, false, e
@@ -244,7 +252,8 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	var rev int64
 	var prior []byte
 	var oldRoom, oldType string
-	e = tx.QueryRowContext(ctx, `SELECT status,revision,info,room_name,request_type FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, info.EgressId).Scan(&old, &rev, &prior, &oldRoom, &oldType)
+	var createAccepted bool
+	e = tx.QueryRowContext(ctx, `SELECT status,revision,info,room_name,request_type,create_accepted FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, info.EgressId).Scan(&old, &rev, &prior, &oldRoom, &oldType, &createAccepted)
 	if e != nil {
 		if e == sql.ErrNoRows {
 			return false, false, ErrEgressNotFound
@@ -289,14 +298,31 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	}
 	if old == int32(info.Status) {
 		if proto.Equal(previous, redactEgressInfo(info)) || !placeholder && previous.UpdatedAt != 0 && info.UpdatedAt != 0 && info.UpdatedAt <= previous.UpdatedAt {
+			if allowCreate && !createAccepted {
+				if _, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET create_accepted=true WHERE egress_id=$1`, info.EgressId); e != nil {
+					return false, false, e
+				}
+				if e = tx.Commit(); e != nil {
+					return false, false, e
+				}
+				return true, false, nil
+			}
 			return false, false, nil
+		}
+	}
+	if info.RoomName == "" && oldRoom != "" {
+		info = proto.Clone(info).(*livekit.EgressInfo)
+		info.RoomName = oldRoom
+		b, e = proto.Marshal(redactEgressInfo(info))
+		if e != nil {
+			return false, false, e
 		}
 	}
 	ended := any(nil)
 	if info.EndedAt != 0 {
 		ended = time.Unix(0, info.EndedAt)
 	}
-	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=$2,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended)
+	_, e = tx.ExecContext(ctx, `UPDATE livekit_egress_state SET room_name=CASE WHEN $2='' THEN room_name ELSE $2 END,status=$3,info=$4,revision=$5,updated_at=now(),ended_at=$6,create_accepted=create_accepted OR $7 WHERE egress_id=$1`, info.EgressId, info.RoomName, info.Status, b, rev+1, ended, allowCreate)
 	if e != nil {
 		return false, false, e
 	}
@@ -313,7 +339,7 @@ func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *li
 	if e = tx.Commit(); e != nil {
 		return false, false, e
 	}
-	return !allowCreate || old == int32(livekit.EgressStatus_EGRESS_STARTING), true, nil
+	return !allowCreate || !createAccepted, true, nil
 }
 func terminalEgressStatus(s livekit.EgressStatus) bool {
 	switch s {

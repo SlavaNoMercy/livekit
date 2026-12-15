@@ -150,3 +150,63 @@ func TestPostgresEgressSnapshotsAndActiveStatuses(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresEgressCreateTelemetryAndRoomIdentity(t *testing.T) {
+	dsn := os.Getenv("LIVEKIT_EGRESS_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set LIVEKIT_EGRESS_POSTGRES_TEST_DSN to an empty disposable PostgreSQL database")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := NewPostgresEgressStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id := "eg_create_once_" + time.Now().UTC().Format("20060102150405.000000000")
+	first := &livekit.EgressInfo{EgressId: id, RoomName: "known-room", Status: livekit.EgressStatus_EGRESS_STARTING, UpdatedAt: 100}
+	created, err := s.CreateEgress(ctx, first)
+	if err != nil || !created {
+		t.Fatalf("first Create = %v, %v", created, err)
+	}
+	second := proto.Clone(first).(*livekit.EgressInfo)
+	second.UpdatedAt, second.RoomId = 101, "enriched-room"
+	created, err = s.CreateEgress(ctx, second)
+	if err != nil || created {
+		t.Fatalf("later changed Create = %v, %v; want snapshot update without another start event", created, err)
+	}
+	got, err := s.LoadEgress(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RoomId != "enriched-room" || got.RoomName != "known-room" {
+		t.Fatalf("enriched snapshot identity = room %q, room id %q", got.RoomName, got.RoomId)
+	}
+	withoutRoom := proto.Clone(got).(*livekit.EgressInfo)
+	withoutRoom.UpdatedAt++
+	withoutRoom.RoomName = ""
+	accepted, changed, err := s.ApplyEgressUpdate(ctx, withoutRoom)
+	if err != nil || !accepted || !changed {
+		t.Fatalf("empty-room update = %v, %v, %v", accepted, changed, err)
+	}
+	got, err = s.LoadEgress(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RoomName != "known-room" {
+		t.Fatalf("empty callback erased room identity: %q", got.RoomName)
+	}
+	items, err := s.ListEgress(ctx, "known-room", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.EgressId == id {
+			return
+		}
+	}
+	t.Fatal("room-filtered listing lost egress after empty-name callback")
+}
