@@ -162,8 +162,9 @@ func (s *PostgresEgressStore) LoadEgress(ctx context.Context, id string) (*livek
 	return info, e
 }
 func (s *PostgresEgressStore) ListEgress(ctx context.Context, room livekit.RoomName, active bool) ([]*livekit.EgressInfo, error) {
-	q := `SELECT info FROM livekit_egress_state WHERE ($1='' OR room_name=$1) AND (NOT $2 OR status IN (1,2,3)) ORDER BY created_at`
-	rows, e := s.db.QueryContext(ctx, q, string(room), active)
+	q := `SELECT info FROM livekit_egress_state WHERE ($1='' OR room_name=$1) AND (NOT $2 OR status IN ($3,$4,$5)) ORDER BY created_at`
+	rows, e := s.db.QueryContext(ctx, q, string(room), active,
+		livekit.EgressStatus_EGRESS_STARTING, livekit.EgressStatus_EGRESS_ACTIVE, livekit.EgressStatus_EGRESS_ENDING)
 	if e != nil {
 		return nil, e
 	}
@@ -183,28 +184,11 @@ func (s *PostgresEgressStore) ListEgress(ctx context.Context, room livekit.RoomN
 	return out, rows.Err()
 }
 func (s *PostgresEgressStore) CreateEgress(ctx context.Context, info *livekit.EgressInfo) (bool, error) {
-	current, err := s.LoadEgress(ctx, info.EgressId)
-	if err != nil {
-		return false, err
-	}
-	if current.RoomName != "" && current.RoomName != info.RoomName {
-		return false, fmt.Errorf("egress %s room identity conflict", info.EgressId)
-	}
-	var storedType string
-	if err = s.db.QueryRowContext(ctx, `SELECT request_type FROM livekit_egress_state WHERE egress_id=$1`, info.EgressId).Scan(&storedType); err != nil {
-		return false, err
-	}
-	if storedType != "" && egressInfoRequestType(info) != "unknown" && storedType != egressInfoRequestType(info) {
-		return false, fmt.Errorf("egress %s request type identity conflict", info.EgressId)
-	}
-	if current.Status != livekit.EgressStatus_EGRESS_STARTING {
-		return false, nil
-	}
-	_, _, err = s.ApplyEgressUpdate(ctx, info)
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	// Create is allowed to materialize an IO callback whose reservation was
+	// made outside this store. ON CONFLICT preserves a concurrent reservation;
+	// the row lock below serializes repeated callbacks and updates.
+	created, _, err := s.createOrUpdateEgress(ctx, info, true)
+	return created, err
 }
 
 func egressInfoRequestType(i *livekit.EgressInfo) string {
@@ -231,6 +215,10 @@ func (s *PostgresEgressStore) UpdateEgress(ctx context.Context, info *livekit.Eg
 }
 
 func (s *PostgresEgressStore) ApplyEgressUpdate(ctx context.Context, info *livekit.EgressInfo) (bool, bool, error) {
+	return s.createOrUpdateEgress(ctx, info, false)
+}
+
+func (s *PostgresEgressStore) createOrUpdateEgress(ctx context.Context, info *livekit.EgressInfo, allowCreate bool) (bool, bool, error) {
 	b, e := proto.Marshal(redactEgressInfo(info))
 	if e != nil {
 		return false, false, e
@@ -240,31 +228,69 @@ func (s *PostgresEgressStore) ApplyEgressUpdate(ctx context.Context, info *livek
 		return false, false, e
 	}
 	defer tx.Rollback()
+	inserted := false
+	if allowCreate {
+		kind := egressInfoRequestType(info)
+		res, execErr := tx.ExecContext(ctx, `INSERT INTO livekit_egress_state(egress_id,room_name,request_type,status,info) VALUES($1,$2,$3,$4,$5) ON CONFLICT(egress_id) DO NOTHING`, info.EgressId, info.RoomName, kind, info.Status, b)
+		e = execErr
+		if e != nil {
+			return false, false, e
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			inserted = true
+		}
+	}
 	var old int32
 	var rev int64
 	var prior []byte
-	e = tx.QueryRowContext(ctx, `SELECT status,revision,info FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, info.EgressId).Scan(&old, &rev, &prior)
+	var oldRoom, oldType string
+	e = tx.QueryRowContext(ctx, `SELECT status,revision,info,room_name,request_type FROM livekit_egress_state WHERE egress_id=$1 FOR UPDATE`, info.EgressId).Scan(&old, &rev, &prior, &oldRoom, &oldType)
 	if e != nil {
+		if e == sql.ErrNoRows {
+			return false, false, ErrEgressNotFound
+		}
 		return false, false, e
 	}
-	if terminalEgressStatus(livekit.EgressStatus(old)) {
-		return false, false, nil
+	if oldRoom != "" && info.RoomName != "" && oldRoom != info.RoomName {
+		return false, false, fmt.Errorf("egress %s room identity conflict", info.EgressId)
 	}
-	if old == int32(info.Status) {
-		return false, false, nil
-	}
-	if !validEgressTransition(livekit.EgressStatus(old), info.Status) {
-		return false, false, nil
+	newType := egressInfoRequestType(info)
+	if oldType != "" && newType != "unknown" && oldType != newType {
+		return false, false, fmt.Errorf("egress %s request type identity conflict", info.EgressId)
 	}
 	previous := new(livekit.EgressInfo)
 	if e = proto.Unmarshal(prior, previous); e != nil {
 		return false, false, e
 	}
+	if inserted {
+		if _, e = tx.ExecContext(ctx, `INSERT INTO livekit_egress_history(egress_id,revision,status,updated_at) VALUES($1,1,$2,now())`, info.EgressId, info.Status); e != nil {
+			return false, false, e
+		}
+		if e = tx.Commit(); e != nil {
+			return false, false, e
+		}
+		return true, true, nil
+	}
+	if terminalEgressStatus(livekit.EgressStatus(old)) {
+		return false, false, nil
+	}
+	if allowCreate && old != int32(livekit.EgressStatus_EGRESS_STARTING) {
+		return false, false, nil
+	}
+	if old != int32(info.Status) && !validEgressTransition(livekit.EgressStatus(old), info.Status) {
+		return false, false, nil
+	}
 	// Worker UpdatedAt is assigned by the worker lifecycle. It can reject a
 	// reordered older callback when both records carry a timestamp; equal/zero
 	// timestamps cannot distinguish ordering, so legal transitions remain the guard.
-	if previous.UpdatedAt != 0 && info.UpdatedAt != 0 && info.UpdatedAt < previous.UpdatedAt {
+	placeholder := previous.EgressId == "" || previous.Status == livekit.EgressStatus_EGRESS_STARTING && previous.RoomName == "" && previous.UpdatedAt == 0
+	if !placeholder && previous.UpdatedAt != 0 && info.UpdatedAt != 0 && info.UpdatedAt < previous.UpdatedAt {
 		return false, false, nil
+	}
+	if old == int32(info.Status) {
+		if proto.Equal(previous, redactEgressInfo(info)) || !placeholder && previous.UpdatedAt != 0 && info.UpdatedAt != 0 && info.UpdatedAt <= previous.UpdatedAt {
+			return false, false, nil
+		}
 	}
 	ended := any(nil)
 	if info.EndedAt != 0 {
@@ -287,7 +313,7 @@ func (s *PostgresEgressStore) ApplyEgressUpdate(ctx context.Context, info *livek
 	if e = tx.Commit(); e != nil {
 		return false, false, e
 	}
-	return true, true, nil
+	return !allowCreate || old == int32(livekit.EgressStatus_EGRESS_STARTING), true, nil
 }
 func terminalEgressStatus(s livekit.EgressStatus) bool {
 	switch s {
