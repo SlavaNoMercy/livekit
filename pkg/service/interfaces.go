@@ -66,6 +66,19 @@ type EgressStore interface {
 	UpdateEgress(ctx context.Context, info *livekit.EgressInfo) error
 }
 
+// EgressIdempotencyStore keeps start-request keys alongside the EgressInfo
+// they identify. Implementations must make reservation atomic across servers.
+type EgressIdempotencyStore interface {
+	ReserveEgressIdempotency(ctx context.Context, keyHash string, record EgressIdempotencyRecord) (existing EgressIdempotencyRecord, created bool, err error)
+	ReleaseEgressIdempotency(ctx context.Context, keyHash string, egressID string) error
+	CompleteEgressIdempotency(ctx context.Context, egressID string, endedAt time.Time) error
+}
+
+type EgressIdempotencyRecord struct {
+	Fingerprint string `json:"fingerprint"`
+	EgressID    string `json:"egress_id"`
+}
+
 //counterfeiter:generate . IngressStore
 type IngressStore interface {
 	StoreIngress(ctx context.Context, info *livekit.IngressInfo) error

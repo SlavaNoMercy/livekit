@@ -71,6 +71,7 @@ func InitializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		rpc.NewEgressClient,
 		rpc.NewIngressClient,
 		getEgressStore,
+		getEgressIdempotencyStore,
 		NewEgressLauncher,
 		NewEgressService,
 		getIngressStore,
@@ -217,6 +218,14 @@ func getEgressStore(s ObjectStore) EgressStore {
 	default:
 		return nil
 	}
+}
+
+// getEgressIdempotencyStore adapts an EgressStore that also implements the
+// atomic idempotency operations required by EgressService. RedisStore provides
+// both interfaces.
+func getEgressIdempotencyStore(s EgressStore) EgressIdempotencyStore {
+	store, _ := s.(EgressIdempotencyStore)
+	return store
 }
 
 func getIngressStore(s ObjectStore) IngressStore {

@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -48,6 +49,11 @@ const (
 	EgressKey        = "egress"
 	EndedEgressKey   = "ended_egress"
 	RoomEgressPrefix = "egress:room:"
+
+	// Egress idempotency keys share a Redis Cluster hash tag because reservation
+	// is performed by a Lua script over both the request key and its Egress index.
+	EgressIdempotencyPrefix       = "{egress}:idempotency:"
+	EgressIdempotencyEgressPrefix = "{egress}:idempotency:egress:"
 
 	// IngressKey is a hash of ingressID => ingress info
 	IngressKey         = "ingress"
@@ -474,8 +480,81 @@ func (s *RedisStore) UpdateEgress(_ context.Context, info *livekit.EgressInfo) e
 	if err != nil {
 		return errors.Wrap(err, "could not update egress info")
 	}
+	if info.EndedAt != 0 {
+		if err = s.CompleteEgressIdempotency(s.ctx, info.EgressId, time.Unix(0, info.EndedAt)); err != nil {
+			return errors.Wrap(err, "could not expire egress idempotency keys")
+		}
+	}
 
 	return nil
+}
+
+var reserveEgressIdempotencyScript = redis.NewScript(`
+local record = redis.call("GET", KEYS[1])
+if record then
+	return {0, record}
+end
+
+redis.call("SET", KEYS[1], ARGV[1])
+redis.call("SADD", KEYS[2], KEYS[1])
+return {1, ARGV[1]}
+`)
+
+var releaseEgressIdempotencyScript = redis.NewScript(`
+redis.call("DEL", KEYS[1])
+redis.call("SREM", KEYS[2], KEYS[1])
+return 1
+`)
+
+func (s *RedisStore) ReserveEgressIdempotency(ctx context.Context, keyHash string, record EgressIdempotencyRecord) (EgressIdempotencyRecord, bool, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return EgressIdempotencyRecord{}, false, err
+	}
+	key := EgressIdempotencyPrefix + keyHash
+	index := EgressIdempotencyEgressPrefix + record.EgressID
+	result, err := reserveEgressIdempotencyScript.Run(ctx, s.rc, []string{key, index}, string(data)).Slice()
+	if err != nil {
+		return EgressIdempotencyRecord{}, false, err
+	}
+	if len(result) != 2 {
+		return EgressIdempotencyRecord{}, false, fmt.Errorf("unexpected egress idempotency reservation response")
+	}
+	created, ok := result[0].(int64)
+	if !ok {
+		return EgressIdempotencyRecord{}, false, fmt.Errorf("unexpected egress idempotency reservation status %T", result[0])
+	}
+	value, ok := result[1].(string)
+	if !ok {
+		return EgressIdempotencyRecord{}, false, fmt.Errorf("unexpected egress idempotency record %T", result[1])
+	}
+	var existing EgressIdempotencyRecord
+	if err = json.Unmarshal([]byte(value), &existing); err != nil {
+		return EgressIdempotencyRecord{}, false, fmt.Errorf("could not decode egress idempotency record: %w", err)
+	}
+	return existing, created == 1, nil
+}
+
+func (s *RedisStore) ReleaseEgressIdempotency(ctx context.Context, keyHash string, egressID string) error {
+	key := EgressIdempotencyPrefix + keyHash
+	index := EgressIdempotencyEgressPrefix + egressID
+	return releaseEgressIdempotencyScript.Run(ctx, s.rc, []string{key, index}).Err()
+}
+
+func (s *RedisStore) CompleteEgressIdempotency(ctx context.Context, egressID string, endedAt time.Time) error {
+	index := EgressIdempotencyEgressPrefix + egressID
+	keys, err := s.rc.SMembers(ctx, index).Result()
+	if err != nil && err != redis.Nil {
+		return err
+	}
+	expiresAt := endedAt.Add(24 * time.Hour)
+	pipe := s.rc.Pipeline()
+	for _, key := range keys {
+		pipe.ExpireAt(ctx, key, expiresAt)
+	}
+	pipe.ExpireAt(ctx, index, expiresAt)
+	_, err = pipe.Exec(ctx)
+	return err
 }
 
 // Deletes egress info 24h after the egress has ended
