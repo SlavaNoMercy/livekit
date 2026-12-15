@@ -54,6 +54,7 @@ type EgressService struct {
 
 type egressLauncher struct {
 	client      rpc.EgressClient
+	startClient rpc.EgressInternalClient
 	io          IOClient
 	store       ServiceStore
 	egressStore EgressStore
@@ -75,12 +76,13 @@ func NewEgressService(
 	}
 }
 
-func NewEgressLauncher(client rpc.EgressClient, io IOClient, store ServiceStore, egressStore EgressStore) rtc.EgressLauncher {
+func NewEgressLauncher(client rpc.EgressClient, startClient rpc.EgressInternalClient, io IOClient, store ServiceStore, egressStore EgressStore) rtc.EgressLauncher {
 	if client == nil {
 		return nil
 	}
 	return &egressLauncher{
 		client:      client,
+		startClient: startClient,
 		io:          io,
 		store:       store,
 		egressStore: egressStore,
@@ -341,7 +343,19 @@ func (s *egressLauncher) StartReservedEgress(ctx context.Context, req *rpc.Start
 }
 
 func (s *egressLauncher) dispatchEgress(ctx context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
-	info, err := s.client.StartEgress(ctx, "", req)
+	var info *livekit.EgressInfo
+	var err error
+	if s.startClient != nil {
+		err = dispatchStartEgress(ctx, func(callCtx context.Context) error {
+			var callErr error
+			info, callErr = s.startClient.StartEgress(callCtx, "", req,
+				psrpc.WithSelectionOpts(psrpc.SelectionOpts{MaximumAffinity: 1, AffinityTimeout: time.Second, ShortCircuitTimeout: 500 * time.Millisecond}),
+			)
+			return callErr
+		}, startEgressRetryWait)
+	} else {
+		info, err = s.client.StartEgress(ctx, "", req)
+	}
 	if err != nil {
 		return nil, err
 	}

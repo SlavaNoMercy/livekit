@@ -74,6 +74,10 @@ func initializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 	if err != nil {
 		return nil, nil, err
 	}
+	egressStartClient, err := newSingleAttemptEgressClient(clientParams)
+	if err != nil {
+		return nil, nil, err
+	}
 	db, cleanup, err := createPostgresDB(conf)
 	if err != nil {
 		return nil, nil, err
@@ -102,7 +106,7 @@ func initializeServer(conf *config.Config, currentNode routing.LocalNode) (*Live
 		cleanup()
 		return nil, nil, err
 	}
-	rtcEgressLauncher := NewEgressLauncher(egressClient, ioInfoService, objectStore, egressStore)
+	rtcEgressLauncher := NewEgressLauncher(egressClient, egressStartClient, ioInfoService, objectStore, egressStore)
 	topicFormatter := rpc.NewTopicFormatter()
 	v2, err := rpc.NewTypedRoomClient(clientParams)
 	if err != nil {
