@@ -26,10 +26,16 @@ func (b *dropFirstEgressResponseBus) Publish(ctx context.Context, channel bus.Ch
 	return b.MessageBus.Publish(ctx, channel, msg)
 }
 
-type ackLossEgressHandler struct{ calls *atomic.Int32 }
+type ackLossEgressHandler struct {
+	calls *atomic.Int32
+	seen  chan *rpc.StartEgressRequest
+}
 
-func (h ackLossEgressHandler) StartEgress(context.Context, *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
+func (h ackLossEgressHandler) StartEgress(_ context.Context, req *rpc.StartEgressRequest) (*livekit.EgressInfo, error) {
 	h.calls.Add(1)
+	if h.seen != nil {
+		h.seen <- req
+	}
 	return &livekit.EgressInfo{EgressId: "eg_ack_loss", Status: livekit.EgressStatus_EGRESS_ACTIVE}, nil
 }
 func (ackLossEgressHandler) StartEgressAffinity(context.Context, *rpc.StartEgressRequest) float32 {
@@ -78,5 +84,58 @@ func TestRawStartEgressDoesNotRedispatchAfterLostAck(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if calls.Load() != 1 {
 		t.Fatalf("handler was redispatched after ambiguous acknowledgement: %d", calls.Load())
+	}
+}
+
+func TestRawStartEgressRetriesNoWorkerWithSamePreparedIdentity(t *testing.T) {
+	b := localbus.New()
+	client, err := newSingleAttemptEgressClient(rpc.ClientParams{Bus: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var calls atomic.Int32
+	seen := make(chan *rpc.StartEgressRequest, 1)
+	var worker rpc.EgressInternalServer
+	ctx := context.Background()
+	prepared := &rpc.StartEgressRequest{EgressId: "eg_same_identity", IdempotencyKey: "key-same", Request: &rpc.StartEgressRequest_Egress{Egress: &livekit.StartEgressRequest{RoomName: "room"}}}
+	err = dispatchStartEgress(ctx, func(callCtx context.Context) error {
+		_, callErr := client.StartEgress(callCtx, "", prepared,
+			psrpc.WithRequestTimeout(100*time.Millisecond),
+			psrpc.WithSelectionOpts(psrpc.SelectionOpts{MaximumAffinity: 1, AffinityTimeout: 5 * time.Millisecond, ShortCircuitTimeout: time.Millisecond}),
+		)
+		if calls.Load() == 0 {
+			// The first request completed selection without a worker. Install one
+			// synchronously before the retry helper enters its backoff window.
+			if callErr != psrpc.ErrNoResponse {
+				return callErr
+			}
+			var createErr error
+			worker, createErr = rpc.NewEgressInternalServer(ackLossEgressHandler{calls: &calls, seen: seen}, b)
+			if createErr != nil {
+				return createErr
+			}
+			if createErr = worker.RegisterStartEgressTopic(""); createErr != nil {
+				return createErr
+			}
+		}
+		return callErr
+	}, 10*time.Millisecond)
+	if worker != nil {
+		defer worker.Shutdown()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("worker invocation count=%d, want 1", calls.Load())
+	}
+	select {
+	case got := <-seen:
+		if got.EgressId != prepared.EgressId || got.IdempotencyKey != prepared.IdempotencyKey {
+			t.Fatalf("worker got identity egress_id=%q key=%q; want %q/%q", got.EgressId, got.IdempotencyKey, prepared.EgressId, prepared.IdempotencyKey)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not receive retry")
 	}
 }
